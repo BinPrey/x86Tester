@@ -402,14 +402,39 @@ namespace x86Tester::Generator
             }
         };
 
+        class EnterLevel : public OperandBase
+        {
+            static constexpr int64_t kValues[] = {
+                0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,   17,
+                18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 0x7F, 0xFF,
+            };
+
+            BaseGenerator<int64_t> _gen{ std::span(kValues) };
+
+        public:
+            ZydisEncoderOperand current() override
+            {
+                ZydisEncoderOperand op{};
+                op.type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                op.imm.s = _gen.current();
+                return op;
+            }
+
+            bool advance() override
+            {
+                return _gen.advance();
+            }
+        };
+
         template<bool TSimple> class Rel8 : public OperandBase
         {
             static constexpr int64_t kValues[] = {
-                2, 8, 16, -2, -8, -16,
+                2,
+                8,
+                0x40,
             };
             static constexpr int64_t kValuesSimple[] = {
-                16,
-                -16,
+                8,
             };
 
             BaseGenerator<int64_t> _gen{ TSimple ? std::span<const int64_t>(kValuesSimple)
@@ -433,11 +458,11 @@ namespace x86Tester::Generator
         template<bool TSimple> class Rel32 : public OperandBase
         {
             static constexpr int64_t kValues[] = {
-                1024, 0x7FFFFFFF, 0x7FFFFFFF, -1024, -0x7FFFFFFF, -0x7FFFFFFF,
+                0x100,
+                0x900,
             };
             static constexpr int64_t kValuesSimple[] = {
-                1024,
-                -1024,
+                0x100,
             };
 
             BaseGenerator<int64_t> _gen{ TSimple ? std::span<const int64_t>(kValuesSimple)
@@ -551,6 +576,179 @@ namespace x86Tester::Generator
         using MemDisp4 = MemDispT<4>;
         using MemDisp8 = MemDispT<8>;
 
+        class MemDispSized : public OperandBase
+        {
+            std::uint16_t _size;
+
+        public:
+            MemDispSized(std::uint16_t size)
+                : _size(size)
+            {
+            }
+
+            ZydisEncoderOperand current() override
+            {
+                ZydisEncoderOperand op{};
+                op.type = ZYDIS_OPERAND_TYPE_MEMORY;
+                op.mem.base = ZYDIS_REGISTER_NONE;
+                op.mem.index = ZYDIS_REGISTER_NONE;
+                op.mem.scale = 0;
+                op.mem.displacement = static_cast<std::int64_t>(Execution::kMemoryWindowAddress);
+                op.mem.size = _size;
+                return op;
+            }
+
+            bool advance() override
+            {
+                return false;
+            }
+        };
+
+        class MemAddrForms : public OperandBase
+        {
+            struct Form
+            {
+                ZydisRegister base;
+                ZydisRegister index;
+                std::uint8_t scale;
+                std::int64_t disp;
+            };
+
+            std::vector<Form> _forms;
+            std::size_t _current{};
+            std::uint16_t _size;
+
+        public:
+            MemAddrForms(std::uint16_t size, bool full)
+                : _size(size)
+            {
+                _forms.push_back(
+                    { ZYDIS_REGISTER_RIP, ZYDIS_REGISTER_NONE, 0, static_cast<std::int64_t>(Execution::kMemoryWindowAddress) });
+
+                if (!full)
+                {
+                    _forms.push_back({ ZYDIS_REGISTER_R15, ZYDIS_REGISTER_NONE, 0, 0 });
+                    _forms.push_back({ ZYDIS_REGISTER_R13, ZYDIS_REGISTER_NONE, 0, 0 });
+                    _forms.push_back({ ZYDIS_REGISTER_R12, ZYDIS_REGISTER_NONE, 0, 0 });
+                    _forms.push_back({ ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_NONE, 0, 0x40 });
+                    _forms.push_back({ ZYDIS_REGISTER_RSP, ZYDIS_REGISTER_NONE, 0, 0x40 });
+                    _forms.push_back({ ZYDIS_REGISTER_RBP, ZYDIS_REGISTER_NONE, 0, -0x40 });
+                    _forms.push_back({ ZYDIS_REGISTER_R15, ZYDIS_REGISTER_NONE, 0, 0x1000 });
+                    _forms.push_back({ ZYDIS_REGISTER_R12, ZYDIS_REGISTER_R13, 8, 0 });
+                    _forms.push_back({ ZYDIS_REGISTER_RSI, ZYDIS_REGISTER_RDI, 2, 0x40 });
+                    _forms.push_back({ ZYDIS_REGISTER_NONE, ZYDIS_REGISTER_R14, 4, 0x40 });
+                    _forms.push_back({ ZYDIS_REGISTER_R15D, ZYDIS_REGISTER_NONE, 0, 0x40 });
+                    return;
+                }
+
+                static constexpr ZydisRegister kBases[] = {
+                    ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RSP, ZYDIS_REGISTER_RBP,  ZYDIS_REGISTER_R12,
+                    ZYDIS_REGISTER_R13, ZYDIS_REGISTER_R15, ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_R15D,
+                };
+                static constexpr ZydisRegister kIndexBases[] = {
+                    ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RSP, ZYDIS_REGISTER_RBP, ZYDIS_REGISTER_R13, ZYDIS_REGISTER_R15,
+                };
+                static constexpr ZydisRegister kIndexes[] = {
+                    ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RBP, ZYDIS_REGISTER_R12, ZYDIS_REGISTER_R13, ZYDIS_REGISTER_R15,
+                };
+                static constexpr std::int64_t kDisps[] = { 0, 0x40, -0x40, 0x1000 };
+                static constexpr std::uint8_t kScales[] = { 1, 2, 4, 8 };
+
+                for (const auto base : kBases)
+                    for (const auto disp : kDisps)
+                        _forms.push_back({ base, ZYDIS_REGISTER_NONE, 0, disp });
+
+                for (const auto base : kIndexBases)
+                    for (const auto index : kIndexes)
+                    {
+                        if (base == index)
+                            continue;
+                        for (const auto scale : kScales)
+                            for (const std::int64_t disp : { std::int64_t{ 0 }, std::int64_t{ 0x40 } })
+                                _forms.push_back({ base, index, scale, disp });
+                    }
+
+                for (const auto index : { ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_R15 })
+                    for (const std::uint8_t scale : { std::uint8_t{ 1 }, std::uint8_t{ 8 } })
+                        _forms.push_back({ ZYDIS_REGISTER_NONE, index, scale, 0x40 });
+
+                _forms.push_back({ ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_ECX, 4, 0x40 });
+                _forms.push_back({ ZYDIS_REGISTER_R15D, ZYDIS_REGISTER_R12D, 8, 0 });
+            }
+
+            ZydisEncoderOperand current() override
+            {
+                const auto& f = _forms[_current];
+                ZydisEncoderOperand op{};
+                op.type = ZYDIS_OPERAND_TYPE_MEMORY;
+                op.mem.base = f.base;
+                op.mem.index = f.index;
+                op.mem.scale = f.scale;
+                op.mem.displacement = f.disp;
+                op.mem.size = _size;
+                return op;
+            }
+
+            bool advance() override
+            {
+                if (++_current < _forms.size())
+                    return true;
+                _current = 0;
+                return false;
+            }
+        };
+
+        class MemVsib : public OperandBase
+        {
+            struct Form
+            {
+                ZydisRegister base;
+                ZydisRegister index;
+                std::uint8_t scale;
+                std::int64_t disp;
+            };
+
+            std::vector<Form> _forms;
+            std::size_t _current{};
+            std::uint16_t _size;
+
+        public:
+            MemVsib(std::uint16_t size, bool ymmIndex)
+                : _size(size)
+            {
+                const ZydisRegister indexes[] = {
+                    ymmIndex ? ZYDIS_REGISTER_YMM4 : ZYDIS_REGISTER_XMM4,
+                    ymmIndex ? ZYDIS_REGISTER_YMM12 : ZYDIS_REGISTER_XMM12,
+                };
+                for (const auto base : { ZYDIS_REGISTER_R15, ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_NONE })
+                    for (const auto index : indexes)
+                        for (const std::uint8_t scale : { std::uint8_t{ 1 }, std::uint8_t{ 4 }, std::uint8_t{ 8 } })
+                            for (const std::int64_t disp : { std::int64_t{ 0 }, std::int64_t{ 0x40 } })
+                                _forms.push_back({ base, index, scale, disp });
+            }
+
+            ZydisEncoderOperand current() override
+            {
+                const auto& f = _forms[_current];
+                ZydisEncoderOperand op{};
+                op.type = ZYDIS_OPERAND_TYPE_MEMORY;
+                op.mem.base = f.base;
+                op.mem.index = f.index;
+                op.mem.scale = f.scale;
+                op.mem.displacement = f.disp;
+                op.mem.size = _size;
+                return op;
+            }
+
+            bool advance() override
+            {
+                if (++_current < _forms.size())
+                    return true;
+                _current = 0;
+                return false;
+            }
+        };
+
         class Operand
         {
             size_t _index{};
@@ -591,11 +789,13 @@ namespace x86Tester::Generator
         class Instr
         {
             ZydisMnemonic _mnemonic;
+            ZydisOperandSizeHint _osz;
             std::vector<Operand> _opGens;
 
         public:
-            Instr(ZydisMnemonic mnemonic)
+            Instr(ZydisMnemonic mnemonic, ZydisOperandSizeHint osz = ZYDIS_OPERAND_SIZE_HINT_NONE)
                 : _mnemonic(mnemonic)
+                , _osz(osz)
             {
             }
 
@@ -613,6 +813,7 @@ namespace x86Tester::Generator
             {
                 ZydisEncoderRequest req{};
                 req.mnemonic = _mnemonic;
+                req.operand_size_hint = _osz;
                 req.operand_count = _opGens.size();
                 for (size_t i = 0; i < _opGens.size(); ++i)
                 {
@@ -656,6 +857,7 @@ namespace x86Tester::Generator
         auto addRmMem = [&](std::uint16_t size) {
             if (opDef.op.encoding != ZYDIS_OPERAND_ENCODING_MODRM_RM)
                 return;
+            gens.add<Generators::MemAddrForms>(size, false);
             switch (size)
             {
                 case 1:
@@ -719,7 +921,10 @@ namespace x86Tester::Generator
                 break;
 
             case ZYDIS_SEMANTIC_OPTYPE_IMM:
-                addSel<Generators::Imm, Generators::ImmSimple>(gens, simplified);
+                if (mnemonic == ZYDIS_MNEMONIC_ENTER && opDef.op.encoding == ZYDIS_OPERAND_ENCODING_UIMM8)
+                    gens.add<Generators::EnterLevel>();
+                else
+                    addSel<Generators::Imm, Generators::ImmSimple>(gens, simplified);
                 break;
             case ZYDIS_SEMANTIC_OPTYPE_FPR:
                 addSel<Generators::St, Generators::StSimple>(gens, simplified);
@@ -739,6 +944,36 @@ namespace x86Tester::Generator
             case ZYDIS_SEMANTIC_OPTYPE_ZMM:
                 addSel<Generators::Zmm, Generators::ZmmSimple>(gens, simplified);
                 break;
+
+            case ZYDIS_SEMANTIC_OPTYPE_MEM:
+            {
+                sfl::static_vector<std::uint16_t, 3> sizes;
+                for (const auto size : opDef.size)
+                {
+                    if (size != 0 && std::find(sizes.begin(), sizes.end(), size) == sizes.end())
+                        sizes.push_back(size);
+                }
+                for (const auto size : sizes)
+                {
+                    gens.add<Generators::MemDispSized>(size);
+                    gens.add<Generators::MemAddrForms>(size, accessesMxcsr(mnemonic));
+                }
+                break;
+            }
+
+            case ZYDIS_SEMANTIC_OPTYPE_MEM_VSIBX:
+            case ZYDIS_SEMANTIC_OPTYPE_MEM_VSIBY:
+            {
+                sfl::static_vector<std::uint16_t, 3> sizes;
+                for (const auto size : opDef.size)
+                {
+                    if (size != 0 && std::find(sizes.begin(), sizes.end(), size) == sizes.end())
+                        sizes.push_back(size);
+                }
+                for (const auto size : sizes)
+                    gens.add<Generators::MemVsib>(size, opDef.type == ZYDIS_SEMANTIC_OPTYPE_MEM_VSIBY);
+                break;
+            }
 
             case ZYDIS_SEMANTIC_OPTYPE_REL:
                 addSel<Generators::Rel8<false>, Generators::Rel8<true>>(gens, simplified);
@@ -782,27 +1017,42 @@ namespace x86Tester::Generator
 
             const ZydisOperandDefinition* operandDefs = ZydisGetOperandDefinitions(base_definition);
 
-            Generators::Instr instr((ZydisMnemonic)mnemonic);
-
-            bool badCombination = false;
-            for (uint8_t j = 0; j < base_definition->operand_count_visible; ++j)
+            sfl::static_vector<ZydisOperandSizeHint, 4> hints{ ZYDIS_OPERAND_SIZE_HINT_NONE };
+            if ((mnemonic == ZYDIS_MNEMONIC_ENTER || mnemonic == ZYDIS_MNEMONIC_LEAVE)
+                && entry.accepts_hint == ZYDIS_SIZE_HINT_OSZ)
             {
-                const ZydisOperandDefinition& opDef = operandDefs[j];
-
-                auto opGen = buildOpGenerators((ZydisMnemonic)mnemonic, opDef, simplified);
-                if (opGen.empty())
-                {
-                    badCombination = true;
-                    break;
-                }
-
-                instr.addOpGen(std::move(opGen));
+                if ((entry.operand_sizes & ZYDIS_WIDTH_16) != 0)
+                    hints.push_back(ZYDIS_OPERAND_SIZE_HINT_16);
+                if ((entry.operand_sizes & ZYDIS_WIDTH_32) != 0)
+                    hints.push_back(ZYDIS_OPERAND_SIZE_HINT_32);
+                if ((entry.operand_sizes & ZYDIS_WIDTH_64) != 0)
+                    hints.push_back(ZYDIS_OPERAND_SIZE_HINT_64);
             }
 
-            if (badCombination)
-                continue;
+            for (const auto hint : hints)
+            {
+                Generators::Instr instr((ZydisMnemonic)mnemonic, hint);
 
-            instrs.push_back(std::move(instr));
+                bool badCombination = false;
+                for (uint8_t j = 0; j < base_definition->operand_count_visible; ++j)
+                {
+                    const ZydisOperandDefinition& opDef = operandDefs[j];
+
+                    auto opGen = buildOpGenerators((ZydisMnemonic)mnemonic, opDef, simplified);
+                    if (opGen.empty())
+                    {
+                        badCombination = true;
+                        break;
+                    }
+
+                    instr.addOpGen(std::move(opGen));
+                }
+
+                if (badCombination)
+                    continue;
+
+                instrs.push_back(std::move(instr));
+            }
         }
     }
 
@@ -874,14 +1124,86 @@ namespace x86Tester::Generator
         uint8_t size{};
     };
 
+    static void fixupIs4Operands(ZydisEncoderRequest& req) noexcept
+    {
+        switch (req.mnemonic)
+        {
+            case ZYDIS_MNEMONIC_VBLENDVPD:
+            case ZYDIS_MNEMONIC_VBLENDVPS:
+            case ZYDIS_MNEMONIC_VFMADDPD:
+            case ZYDIS_MNEMONIC_VFMADDPS:
+            case ZYDIS_MNEMONIC_VFMADDSD:
+            case ZYDIS_MNEMONIC_VFMADDSS:
+            case ZYDIS_MNEMONIC_VFMADDSUBPD:
+            case ZYDIS_MNEMONIC_VFMADDSUBPS:
+            case ZYDIS_MNEMONIC_VFMSUBADDPD:
+            case ZYDIS_MNEMONIC_VFMSUBADDPS:
+            case ZYDIS_MNEMONIC_VFMSUBPD:
+            case ZYDIS_MNEMONIC_VFMSUBPS:
+            case ZYDIS_MNEMONIC_VFMSUBSD:
+            case ZYDIS_MNEMONIC_VFMSUBSS:
+            case ZYDIS_MNEMONIC_VFNMADDPD:
+            case ZYDIS_MNEMONIC_VFNMADDPS:
+            case ZYDIS_MNEMONIC_VFNMADDSD:
+            case ZYDIS_MNEMONIC_VFNMADDSS:
+            case ZYDIS_MNEMONIC_VFNMSUBPD:
+            case ZYDIS_MNEMONIC_VPMACSSDD:
+            case ZYDIS_MNEMONIC_VPMACSSDQH:
+            case ZYDIS_MNEMONIC_VFNMSUBPS:
+            case ZYDIS_MNEMONIC_VFNMSUBSD:
+            case ZYDIS_MNEMONIC_VFNMSUBSS:
+            case ZYDIS_MNEMONIC_VPBLENDVB:
+            case ZYDIS_MNEMONIC_VPCMOV:
+            case ZYDIS_MNEMONIC_VPERMIL2PD:
+            case ZYDIS_MNEMONIC_VPERMIL2PS:
+            case ZYDIS_MNEMONIC_VPMACSDD:
+            case ZYDIS_MNEMONIC_VPMACSDQH:
+            case ZYDIS_MNEMONIC_VPMACSDQL:
+            case ZYDIS_MNEMONIC_VPMACSSDQL:
+            case ZYDIS_MNEMONIC_VPMACSSWW:
+            case ZYDIS_MNEMONIC_VPMACSSWD:
+            case ZYDIS_MNEMONIC_VPMACSWD:
+            case ZYDIS_MNEMONIC_VPMACSWW:
+            case ZYDIS_MNEMONIC_VPMADCSSWD:
+            case ZYDIS_MNEMONIC_VPMADCSWD:
+            case ZYDIS_MNEMONIC_VPPERM:
+                break;
+            default:
+                return;
+        }
+
+        const auto opType2 = req.operands[2].type;
+        const auto opType3 = req.operands[3].type;
+        if (opType2 == ZYDIS_OPERAND_TYPE_REGISTER && opType3 == ZYDIS_OPERAND_TYPE_MEMORY)
+        {
+            req.operands[2].reg.is4 = ZYAN_TRUE;
+        }
+        else if (
+            (opType2 == ZYDIS_OPERAND_TYPE_REGISTER && opType3 == ZYDIS_OPERAND_TYPE_REGISTER)
+            || (opType2 == ZYDIS_OPERAND_TYPE_MEMORY && opType3 == ZYDIS_OPERAND_TYPE_REGISTER))
+        {
+            req.operands[3].reg.is4 = ZYAN_TRUE;
+        }
+    }
+
     static EncodeResult checkEncode(ZydisEncoderRequest req, ZydisMachineMode mode)
     {
         req.machine_mode = mode;
+        fixupIs4Operands(req);
 
         EncodeResult res{};
 
+        bool ripRelative = false;
+        for (ZyanU8 i = 0; i < req.operand_count; ++i)
+        {
+            if (req.operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY && req.operands[i].mem.base == ZYDIS_REGISTER_RIP)
+                ripRelative = true;
+        }
+
         ZyanUSize len = sizeof(res.buf);
-        if (res.status = ZydisEncoderEncodeInstruction(&req, res.buf, &len); res.status != ZYAN_STATUS_SUCCESS)
+        res.status = ripRelative ? ZydisEncoderEncodeInstructionAbsolute(&req, res.buf, &len, Execution::kCodeAddress)
+                                 : ZydisEncoderEncodeInstruction(&req, res.buf, &len);
+        if (res.status != ZYAN_STATUS_SUCCESS)
         {
             return res;
         }
@@ -983,10 +1305,6 @@ namespace x86Tester::Generator
     {
         switch (category)
         {
-            case ZYDIS_CATEGORY_COND_BR:
-            case ZYDIS_CATEGORY_UNCOND_BR:
-            case ZYDIS_CATEGORY_CALL:
-            case ZYDIS_CATEGORY_RET:
             case ZYDIS_CATEGORY_INTERRUPT:
             case ZYDIS_CATEGORY_SYSCALL:
             case ZYDIS_CATEGORY_SYSTEM:
@@ -1005,6 +1323,7 @@ namespace x86Tester::Generator
             case ZYDIS_CATEGORY_RDPRU:
             case ZYDIS_CATEGORY_RDWRFSGS:
             case ZYDIS_CATEGORY_XSAVE:
+            case ZYDIS_CATEGORY_XSAVEOPT:
             case ZYDIS_CATEGORY_SGX:
             case ZYDIS_CATEGORY_KNCSCALAR:
             case ZYDIS_CATEGORY_PADLOCK:
@@ -1051,6 +1370,8 @@ namespace x86Tester::Generator
                 return info.avxvnniint8;
             case ZYDIS_ISA_EXT_AVX_VNNI_INT16:
                 return info.avxvnniint16;
+            case ZYDIS_ISA_EXT_RAO_INT:
+                return info.raoint;
             case ZYDIS_ISA_EXT_CET:
                 return info.cet;
             case ZYDIS_ISA_EXT_PKU:
@@ -1098,36 +1419,54 @@ namespace x86Tester::Generator
         }
     }
 
-    static bool isSupportedInstruction(const ZydisDisassembledInstruction& instr)
+    static bool isSupportedInstruction(const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands)
     {
-        if (!isSupportedCategory(instr.info.meta.category))
+        if (!isSupportedCategory(instr.meta.category))
             return false;
 
-        if (!isSupportMnemonic(instr.info.mnemonic))
+        if (!isSupportMnemonic(instr.mnemonic))
             return false;
 
-        if (!isSupportedIsaExt(instr.info.meta.isa_ext))
+        if (!isSupportedIsaExt(instr.meta.isa_ext))
             return false;
 
-        if ((instr.info.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) != 0)
+        if ((instr.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) != 0)
             return false;
 
         // APX uses the extended GPRs R16-R31, which the harness CONTEXT has no storage for.
-        if (instr.info.meta.isa_ext == ZYDIS_ISA_EXT_APXEVEX || instr.info.meta.isa_ext == ZYDIS_ISA_EXT_APXLEGACY)
+        if (instr.meta.isa_ext == ZYDIS_ISA_EXT_APXEVEX || instr.meta.isa_ext == ZYDIS_ISA_EXT_APXLEGACY)
             return false;
 
-        if (instr.info.meta.isa_ext == ZYDIS_ISA_EXT_UINTR)
+        if (instr.meta.isa_ext == ZYDIS_ISA_EXT_UINTR)
             return false;
 
-        if (instr.info.encoding == ZYDIS_INSTRUCTION_ENCODING_MVEX)
+        if (instr.encoding == ZYDIS_INSTRUCTION_ENCODING_MVEX)
             return false;
-        if (instr.info.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX)
+        if (instr.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX)
             return false;
+
+        switch (instr.meta.category)
+        {
+            case ZYDIS_CATEGORY_COND_BR:
+            case ZYDIS_CATEGORY_UNCOND_BR:
+            case ZYDIS_CATEGORY_CALL:
+            case ZYDIS_CATEGORY_RET:
+                if (!isNearBranch(instr) || instr.operand_width == 16)
+                    return false;
+                switch (instr.mnemonic)
+                {
+                    case ZYDIS_MNEMONIC_IRET:
+                    case ZYDIS_MNEMONIC_IRETD:
+                    case ZYDIS_MNEMONIC_IRETQ:
+                        return false;
+                }
+                break;
+        }
 
         std::size_t memOperands = 0;
-        for (std::size_t i = 0; i < instr.info.operand_count; ++i)
+        for (std::size_t i = 0; i < instr.operand_count; ++i)
         {
-            const auto& op = instr.operands[i];
+            const auto& op = operands[i];
             // A memory read/write operand the harness can't set up disqualifies the instruction, but an
             // AGEN operand only computes an address (its base/index registers are read, never the
             // memory itself), so it is fine. A stack based operand is set up in the harness window.
@@ -1140,8 +1479,48 @@ namespace x86Tester::Generator
                     || op.mem.base == ZYDIS_REGISTER_DI || op.mem.base == ZYDIS_REGISTER_RSI
                     || op.mem.base == ZYDIS_REGISTER_ESI || op.mem.base == ZYDIS_REGISTER_SI;
                 const bool dispOnly = op.mem.base == ZYDIS_REGISTER_NONE && op.mem.index == ZYDIS_REGISTER_NONE;
-                if ((!stack && !str && !dispOnly) || memOperands > 2)
+                const bool frame = instr.mnemonic == ZYDIS_MNEMONIC_LEAVE
+                    && (op.mem.base == ZYDIS_REGISTER_RBP || op.mem.base == ZYDIS_REGISTER_EBP
+                        || op.mem.base == ZYDIS_REGISTER_BP);
+                const bool rip = isRipWindowMemOperand(instr, op);
+                const bool vsib = isVectorIndexMemOperand(op)
+                    && (op.mem.base == ZYDIS_REGISTER_NONE || ZydisRegisterGetClass(op.mem.base) == ZYDIS_REGCLASS_GPR64
+                        || ZydisRegisterGetClass(op.mem.base) == ZYDIS_REGCLASS_GPR32);
+                if ((!stack && !str && !dispOnly && !frame && !rip && !vsib && !isRegBasedMemOperand(op)) || memOperands > 2)
                     return false;
+                if (op.mem.base == ZYDIS_REGISTER_RIP && !rip)
+                    return false;
+
+                if (isRegBasedMemOperand(op) || vsib)
+                {
+                    const auto mode = instr.machine_mode;
+                    const auto rootOf = [&](ZydisRegister r) {
+                        return r == ZYDIS_REGISTER_NONE ? ZYDIS_REGISTER_NONE : ZydisRegisterGetLargestEnclosing(mode, r);
+                    };
+                    const auto base = rootOf(op.mem.base);
+                    const auto index = rootOf(op.mem.index);
+                    for (std::size_t j = 0; j < instr.operand_count; ++j)
+                    {
+                        if (j == i)
+                            continue;
+                        const auto& other = operands[j];
+                        sfl::static_vector<ZydisRegister, 2> used;
+                        if (other.type == ZYDIS_OPERAND_TYPE_REGISTER)
+                            used.push_back(rootOf(other.reg.value));
+                        else if (other.type == ZYDIS_OPERAND_TYPE_MEMORY)
+                        {
+                            used.push_back(rootOf(other.mem.base));
+                            used.push_back(rootOf(other.mem.index));
+                        }
+                        for (const auto r : used)
+                        {
+                            if (r == ZYDIS_REGISTER_NONE)
+                                continue;
+                            if (r == base || r == index)
+                                return false;
+                        }
+                    }
+                }
             }
             if (op.type == ZYDIS_OPERAND_TYPE_REGISTER)
             {
@@ -1161,7 +1540,7 @@ namespace x86Tester::Generator
                         return false;
                 }
 
-                const auto enclosing = ZydisRegisterGetLargestEnclosing(instr.info.machine_mode, op.reg.value);
+                const auto enclosing = ZydisRegisterGetLargestEnclosing(instr.machine_mode, op.reg.value);
                 if (enclosing >= ZYDIS_REGISTER_R16 && enclosing <= ZYDIS_REGISTER_R31)
                     return false;
             }
@@ -1170,23 +1549,30 @@ namespace x86Tester::Generator
         return true;
     }
 
-    static bool isInstructionWritingRegs(const ZydisDisassembledInstruction& instr)
+    static bool isInstructionWritingRegs(const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands)
     {
-        if (instr.info.cpu_flags->modified || instr.info.cpu_flags->undefined || instr.info.cpu_flags->set_0
-            || instr.info.cpu_flags->set_1)
+        if (isNearBranch(instr))
+            return true;
+
+        if (instr.cpu_flags->modified || instr.cpu_flags->undefined || instr.cpu_flags->set_0 || instr.cpu_flags->set_1)
         {
             return true;
         }
 
-        if (instr.info.fpu_flags->modified || instr.info.fpu_flags->undefined || instr.info.fpu_flags->set_0
-            || instr.info.fpu_flags->set_1)
+        if (instr.fpu_flags->modified || instr.fpu_flags->undefined || instr.fpu_flags->set_0 || instr.fpu_flags->set_1)
         {
             return true;
         }
 
-        for (std::size_t i = 0; i < instr.info.operand_count; ++i)
+        for (std::size_t i = 0; i < instr.operand_count; ++i)
         {
-            const auto& op = instr.operands[i];
+            const auto& op = operands[i];
+
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.type != ZYDIS_MEMOP_TYPE_AGEN
+                && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0)
+            {
+                return true;
+            }
 
             if (op.type != ZYDIS_OPERAND_TYPE_REGISTER)
             {
@@ -1196,6 +1582,11 @@ namespace x86Tester::Generator
             if ((op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) == 0)
             {
                 continue;
+            }
+
+            if (op.reg.value == ZYDIS_REGISTER_MXCSR)
+            {
+                return true;
             }
 
             switch (ZydisRegisterGetClass(op.reg.value))
@@ -1220,6 +1611,16 @@ namespace x86Tester::Generator
         return false;
     }
 
+    static bool decodeInstruction(
+        ZydisMachineMode mode, std::span<const std::uint8_t> data, ZydisDecodedInstruction& instr,
+        std::span<ZydisDecodedOperand> operands)
+    {
+        ZydisDecoder decoder;
+        ZydisDecoderInit(&decoder, mode, ZydisStackWidth::ZYDIS_STACK_WIDTH_64);
+
+        return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, data.data(), data.size(), &instr, operands.data()));
+    }
+
     template<bool TBuildInParallel>
     InstructionEntries buildInstructionsImpl(ZydisMachineMode mode, ZydisMnemonic mnemonic, ProgressReportFn reporter)
     {
@@ -1239,9 +1640,11 @@ namespace x86Tester::Generator
                 auto encodeRes = checkEncode(req, mode);
                 bool isValid = encodeRes.status == ZYAN_STATUS_SUCCESS;
 
-                ZydisDisassembledInstruction dis;
-                if (isValid && ZYAN_SUCCESS(ZydisDisassembleIntel(mode, 0, encodeRes.buf, encodeRes.size, &dis))
-                    && isSupportedInstruction(dis))
+                ZydisDecodedInstruction dis;
+                ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
+
+                if (isValid && decodeInstruction(mode, { encodeRes.buf, encodeRes.size }, dis, operands)
+                    && isSupportedInstruction(dis, operands))
                 {
                     CondLockGuard<TBuildInParallel> lock(mtx);
 
@@ -1277,21 +1680,35 @@ namespace x86Tester::Generator
 
     static std::size_t getRegOffset(ZydisRegister reg);
 
-    static std::string behaviorKey(const ZydisDisassembledInstruction& d)
+    static std::string behaviorKey(const ZydisDecodedInstruction& d, std::span<const ZydisDecodedOperand> operands)
     {
         std::string key;
-        key += std::to_string(static_cast<int>(d.info.mnemonic));
+        key += std::to_string(static_cast<int>(d.mnemonic));
         key += ':';
-        key += std::to_string(static_cast<int>(d.info.encoding));
+        key += std::to_string(static_cast<int>(d.encoding));
         key += ':';
-        key += std::to_string(static_cast<int>(d.info.opcode_map));
+        key += std::to_string(static_cast<int>(d.opcode_map));
         key += '.';
-        key += std::to_string(static_cast<int>(d.info.opcode));
+        key += std::to_string(static_cast<int>(d.opcode));
+
+        bool lengthMatters = isNearBranch(d);
+        for (std::size_t i = 0; i < d.operand_count; ++i)
+        {
+            const auto& op = operands[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY
+                && (op.mem.base == ZYDIS_REGISTER_RIP || op.mem.base == ZYDIS_REGISTER_EIP))
+                lengthMatters = true;
+        }
+        if (lengthMatters)
+        {
+            key += 'L';
+            key += std::to_string(static_cast<int>(d.length));
+        }
 
         sfl::static_vector<ZydisRegister, 12> slots;
 
         const auto slotOf = [&](ZydisRegister reg) -> int {
-            const auto root = getEnclosingReg(d.info.machine_mode, reg);
+            const auto root = getEnclosingReg(d.machine_mode, reg);
             for (std::size_t s = 0; s < slots.size(); ++s)
                 if (slots[s] == root)
                     return static_cast<int>(s);
@@ -1311,9 +1728,9 @@ namespace x86Tester::Generator
                 key += 'z';
         };
 
-        for (std::size_t i = 0; i < d.info.operand_count; ++i)
+        for (std::size_t i = 0; i < d.operand_count; ++i)
         {
-            const auto& op = d.operands[i];
+            const auto& op = operands[i];
             key += ';';
             if (op.type == ZYDIS_OPERAND_TYPE_REGISTER)
             {
@@ -1323,6 +1740,13 @@ namespace x86Tester::Generator
             {
                 key += 'I';
                 key += std::to_string(op.imm.value.u);
+            }
+            else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && isRegBasedMemOperand(op))
+            {
+                key += "MR";
+                key += std::to_string(static_cast<int>(op.mem.type));
+                key += '.';
+                key += std::to_string(op.size);
             }
             else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY)
             {
@@ -1414,14 +1838,14 @@ namespace x86Tester::Generator
         return ZYDIS_STACK_WIDTH_64;
     }
 
-    sfl::static_vector<ZydisRegister, 7> getWrittenRegisters(const ZydisDisassembledInstruction& dis)
+    sfl::static_vector<ZydisRegister, kMaxInstrRegs> getWrittenRegisters(const ZydisDecodedInstruction& dis, std::span<const ZydisDecodedOperand> operands)
     {
         std::bitset<ZYDIS_REGISTER_MAX_VALUE + 1> roots;
-        sfl::static_vector<ZydisRegister, 7> result;
+        sfl::static_vector<ZydisRegister, kMaxInstrRegs> result;
 
-        for (const auto reg : getRegsModified(dis))
+        for (const auto reg : getRegsModified(dis, operands))
         {
-            const auto rootReg = getRootReg(dis.info.machine_mode, reg);
+            const auto rootReg = getRootReg(dis.machine_mode, reg);
             if (!roots.test(rootReg))
             {
                 roots.set(rootReg);
@@ -1432,16 +1856,17 @@ namespace x86Tester::Generator
         return result;
     }
 
-    sfl::static_vector<ZydisRegister, 7> getReadRegisters(const ZydisDisassembledInstruction& dis)
+    sfl::static_vector<ZydisRegister, kMaxInstrRegs> getReadRegisters(
+        const ZydisDecodedInstruction& dis, std::span<const ZydisDecodedOperand> operands)
     {
         std::bitset<ZYDIS_REGISTER_MAX_VALUE + 1> roots;
-        sfl::static_vector<ZydisRegister, 7> result;
+        sfl::static_vector<ZydisRegister, kMaxInstrRegs> result;
 
-        for (const auto reg : getRegsRead(dis))
+        for (const auto reg : getRegsRead(dis, operands))
         {
             if (!isRegFiltered(reg))
             {
-                const auto rootReg = getRootReg(dis.info.machine_mode, reg);
+                const auto rootReg = getRootReg(dis.machine_mode, reg);
                 if (!roots.test(rootReg))
                 {
                     roots.set(rootReg);
@@ -1458,6 +1883,7 @@ namespace x86Tester::Generator
         Logging::ProgressReport _("Building instruction combination index...");
 
         std::bitset<ZYDIS_MNEMONIC_MAX_VALUE + 1> selected;
+        std::mutex selectedMtx;
 
         ZydisDecoder decoder{};
         ZydisDecoderInit(&decoder, mode, getStackWidth(mode));
@@ -1471,8 +1897,11 @@ namespace x86Tester::Generator
             Logging::updateProgress(i.fetch_add(1) + 1, totalGenerators);
 
             const auto mnemonic = instr.mnemonic();
-            if (selected[mnemonic])
-                return;
+            {
+                std::lock_guard<std::mutex> lock(selectedMtx);
+                if (selected[mnemonic])
+                    return;
+            }
 
             for (;;)
             {
@@ -1481,10 +1910,10 @@ namespace x86Tester::Generator
                 {
                     ZydisDisassembledInstruction dis{};
                     if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, encodeRes.buf, encodeRes.size, &dis.info, dis.operands))
-                        && isSupportedInstruction(dis) && filter.passes(dis.info.meta.category)
+                        && isSupportedInstruction(dis.info, dis.operands) && filter.passes(dis.info.meta.category)
                         && filter.passes(dis.info.meta.isa_ext))
                     {
-                        if (!isInstructionWritingRegs(dis))
+                        if (!isInstructionWritingRegs(dis.info, dis.operands))
                         {
 #ifndef NDEBUG
                             const char* mnemonicStr = ZydisMnemonicGetString(dis.info.mnemonic);
@@ -1493,6 +1922,7 @@ namespace x86Tester::Generator
                             return;
                         }
 
+                        std::lock_guard<std::mutex> lock(selectedMtx);
                         selected.set(mnemonic);
                         return;
                     }
@@ -1542,12 +1972,12 @@ namespace x86Tester::Generator
     static constexpr auto kAbortTestCaseThreshold = 100'000;
     static constexpr auto kReportInputsThreshold = kAbortTestCaseThreshold * 80 / 100;
 
-    static sfl::static_vector<ZydisRegister, 7> getRegsUsed(const ZydisDisassembledInstruction& instr)
+    static sfl::static_vector<ZydisRegister, kMaxInstrRegs> getRegsUsed(const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands)
     {
         sfl::small_flat_set<ZydisRegister, 7> regs;
-        for (std::size_t i = 0; i < instr.info.operand_count; ++i)
+        for (std::size_t i = 0; i < instr.operand_count; ++i)
         {
-            const auto& op = instr.operands[i];
+            const auto& op = operands[i];
             if (op.type == ZYDIS_OPERAND_TYPE_REGISTER)
             {
                 if (!isRegFiltered(op.reg.value))
@@ -1564,14 +1994,14 @@ namespace x86Tester::Generator
         return sortRegs(regs);
     }
 
-    static std::uint32_t getFlagsRead(const ZydisDisassembledInstruction& instr)
+    static std::uint32_t getFlagsRead(const ZydisDecodedInstruction& instr)
     {
         std::uint32_t flags = 0;
-        flags |= instr.info.cpu_flags->tested;
+        flags |= instr.cpu_flags->tested;
         // In order to capture what undefined result it needs to force feeding them as inputs prior.
         // It captures keep vs overwrite behavior, which is what the harness needs to know to set up the inputs correctly.
-        flags |= instr.info.cpu_flags->undefined;
-        flags |= instr.info.cpu_flags->modified;
+        flags |= instr.cpu_flags->undefined;
+        flags |= instr.cpu_flags->modified;
 
         return flags;
     }
@@ -1591,9 +2021,9 @@ namespace x86Tester::Generator
 
     static void advanceInputs(
         Execution::ScopedContext& ctx, std::mt19937_64& prng, std::vector<InputGenerator>& inputGens,
-        const ZydisDisassembledInstruction& instr, TestCaseEntry& testEntry, std::size_t iteration)
+        const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands, TestCaseEntry& testEntry, std::size_t iteration)
     {
-        const auto regsRead = getRegsRead(instr);
+        const auto regsRead = getRegsRead(instr, operands);
         const auto flagsRead = getFlagsRead(instr);
         const auto flagsSet0 = getFlagsSet0(instr);
         const auto flagsSet1 = getFlagsSet1(instr);
@@ -1601,7 +2031,7 @@ namespace x86Tester::Generator
         sfl::small_flat_set<ZydisRegister, 5> regsReadBig;
         for (const auto& reg : regsRead)
         {
-            const auto bigReg = getRootReg(instr.info.machine_mode, reg);
+            const auto bigReg = getRootReg(instr.machine_mode, reg);
             regsReadBig.insert(bigReg);
         }
 
@@ -1611,7 +2041,7 @@ namespace x86Tester::Generator
             if (isRegFiltered(reg))
                 continue;
 
-            const auto bigRegSize = static_cast<size_t>(ZydisRegisterGetWidth(instr.info.machine_mode, reg) / 8);
+            const auto bigRegSize = static_cast<size_t>(ZydisRegisterGetWidth(instr.machine_mode, reg) / 8);
             constexpr uint8_t ccBytes[] = {
                 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
                 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
@@ -1631,10 +2061,10 @@ namespace x86Tester::Generator
                 continue;
 
             std::uint8_t regBuf[256]{};
-            const std::size_t usedRegBitSize = ZydisRegisterGetWidth(instr.info.machine_mode, reg);
+            const std::size_t usedRegBitSize = ZydisRegisterGetWidth(instr.machine_mode, reg);
             const std::size_t usedRegByteSize = usedRegBitSize / 8;
-            const auto bigReg = getRootReg(instr.info.machine_mode, reg);
-            const std::size_t bigRegBitSize = ZydisRegisterGetWidth(instr.info.machine_mode, bigReg);
+            const auto bigReg = getRootReg(instr.machine_mode, reg);
+            const std::size_t bigRegBitSize = ZydisRegisterGetWidth(instr.machine_mode, bigReg);
             const std::size_t bigRegByteSize = bigRegBitSize / 8;
 
             // In case inputs are ah, al we need to re-use the existing data in the root register.
@@ -1649,13 +2079,16 @@ namespace x86Tester::Generator
             // the random per-operand sweep almost never lands every input on the same extreme at
             // once, which is what result-is-zero (e.g. ZF after OR) or result-is-all-ones (e.g.
             // PEXT with an all-ones mask) outputs require.
-            const bool isControlWord = reg == ZYDIS_REGISTER_X87CONTROL;
+            const bool isControlWord = reg == ZYDIS_REGISTER_X87CONTROL || reg == ZYDIS_REGISTER_MXCSR;
             if (!isControlWord && iteration == 0)
                 std::memset(regBuf + regOffset, 0x00, usedRegByteSize);
             else if (!isControlWord && iteration == 1)
                 std::memset(regBuf + regOffset, 0xFF, usedRegByteSize);
             else
                 std::memcpy(regBuf + regOffset, inputData.data(), usedRegByteSize);
+
+            if (bigReg == ZYDIS_REGISTER_X87STATUS)
+                regBuf[1] &= 0xC7;
 
             ctx.setRegBytes(bigReg, std::span<const std::uint8_t>{ regBuf, bigRegByteSize });
 
@@ -1766,12 +2199,12 @@ namespace x86Tester::Generator
     }
 
     static void presetModifiedRegs(
-        ZydisMachineMode mode, Execution::ScopedContext& ctx, const ZydisDisassembledInstruction& instr, std::uint8_t value)
+        ZydisMachineMode mode, Execution::ScopedContext& ctx, const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands, std::uint8_t value)
     {
         std::uint8_t regBuf[256];
         std::memset(regBuf, value, sizeof(regBuf));
 
-        for (const auto reg : getRegsModified(instr))
+        for (const auto reg : getRegsModified(instr, operands))
         {
             const auto bigReg = getRootReg(mode, reg);
             const std::size_t bigRegSize = ZydisRegisterGetWidth(mode, bigReg) / 8;
@@ -1781,6 +2214,7 @@ namespace x86Tester::Generator
 
     static void reapplyInputs(Execution::ScopedContext& ctx, const TestCaseEntry& input)
     {
+        ctx.restoreFpControlDefaults();
         for (const auto& [bigReg, bytes] : input.inputRegs)
         {
             ctx.setRegBytes(bigReg, std::span<const std::uint8_t>{ bytes.data(), bytes.size() });
@@ -1789,12 +2223,12 @@ namespace x86Tester::Generator
     }
 
     static void captureOutputs(
-        Execution::ScopedContext& ctx, const ZydisDisassembledInstruction& instr, TestCaseEntry& testEntry)
+        Execution::ScopedContext& ctx, const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands, TestCaseEntry& testEntry)
     {
-        for (const auto regModified : getRegsModified(instr))
+        for (const auto regModified : getRegsModified(instr, operands))
         {
-            const auto bigReg = getRootReg(instr.info.machine_mode, regModified);
-            const auto bigSize = ZydisRegisterGetWidth(instr.info.machine_mode, bigReg);
+            const auto bigReg = getRootReg(instr.machine_mode, regModified);
+            const auto bigSize = ZydisRegisterGetWidth(instr.machine_mode, bigReg);
 
             const auto regData = ctx.getRegBytes(bigReg);
 
@@ -1806,7 +2240,7 @@ namespace x86Tester::Generator
             testEntry.outputFlags = ctx.getRegValue<uint32_t>(ZYDIS_REGISTER_EFLAGS);
 
             // Remove all flags that are not reported by Zydis.
-            const auto* cpuFlags = instr.info.cpu_flags;
+            const auto* cpuFlags = instr.cpu_flags;
             *testEntry.outputFlags &= (cpuFlags->modified | cpuFlags->set_0 | cpuFlags->set_1 | cpuFlags->undefined);
         }
     }
@@ -1927,11 +2361,11 @@ namespace x86Tester::Generator
     }
 
     static std::vector<InputGenerator> setupInputGenerators(
-        std::mt19937_64& prng, const ZydisDisassembledInstruction& instr, CpuidSweep* cpuidSweep)
+        std::mt19937_64& prng, const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands, CpuidSweep* cpuidSweep)
     {
         std::vector<InputGenerator> generators;
 
-        const auto regsRead = getRegsRead(instr);
+        const auto regsRead = getRegsRead(instr, operands);
 
         // Generate input generators for registers.
         for (const auto& reg : regsRead)
@@ -1941,13 +2375,20 @@ namespace x86Tester::Generator
 
             if (reg == ZYDIS_REGISTER_X87CONTROL)
             {
-                generators.emplace_back(&Detail::kX87ControlWords, prng);
+                generators.emplace_back(
+                    storesFpuControl(instr.mnemonic) ? &Detail::kX87ControlWordsAll : &Detail::kX87ControlWords, prng);
+                continue;
+            }
+
+            if (reg == ZYDIS_REGISTER_MXCSR)
+            {
+                generators.emplace_back(&Detail::kMxcsrValues, prng);
                 continue;
             }
 
             if (cpuidSweep != nullptr)
             {
-                const auto root = getRootReg(instr.info.machine_mode, reg);
+                const auto root = getRootReg(instr.machine_mode, reg);
                 if (root == ZYDIS_REGISTER_RAX)
                 {
                     generators.emplace_back(cpuidSweep, 0, true, prng);
@@ -1960,18 +2401,18 @@ namespace x86Tester::Generator
                 }
             }
 
-            const auto regSize = ZydisRegisterGetWidth(instr.info.machine_mode, reg);
+            const auto regSize = ZydisRegisterGetWidth(instr.machine_mode, reg);
             generators.emplace_back(regSize, prng);
         }
 
         return generators;
     }
 
-    static bool isInputFromImmediate(const ZydisDisassembledInstruction& instr)
+    static bool isInputFromImmediate(const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands)
     {
-        for (std::size_t i = 0; i < instr.info.operand_count; ++i)
+        for (std::size_t i = 0; i < instr.operand_count; ++i)
         {
-            const auto& op = instr.operands[i];
+            const auto& op = operands[i];
             if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 return true;
         }
@@ -1985,16 +2426,16 @@ namespace x86Tester::Generator
         ZydisDisassembledInstruction instr{};
         ZydisDisassembleIntel(mode, 0, instrData.data(), instrData.size(), &instr);
 
-        if (!isSupportedInstruction(instr))
+        if (!isSupportedInstruction(instr.info, instr.operands))
             return;
 
         const bool isCpuid = instr.info.mnemonic == ZYDIS_MNEMONIC_CPUID;
 
-        const auto isInputImmediate = isInputFromImmediate(instr);
+        const auto isInputImmediate = isInputFromImmediate(instr.info, instr.operands);
         const auto maxAttempts = isInputImmediate ? kAbortTestCaseThreshold / 3 : kAbortTestCaseThreshold;
 
-        const auto testMatrix = isCpuid ? std::vector<TestBitInfo>{} : generateTestMatrix(instr);
-        const auto memInfo = getMemInfo(instr);
+        const auto testMatrix = isCpuid ? std::vector<TestBitInfo>{} : generateTestMatrix(instr.info, instr.operands);
+        const auto memInfo = getMemInfo(instr.info, instr.operands);
         const bool memSweep = memInfo.sweep();
         if (!isCpuid && testMatrix.empty() && !memSweep)
             return;
@@ -2015,7 +2456,7 @@ namespace x86Tester::Generator
         if (isCpuid)
             buildCpuidPairs(cpuidSweep);
 
-        auto inputGenerators = setupInputGenerators(prng, instr, isCpuid ? &cpuidSweep : nullptr);
+        auto inputGenerators = setupInputGenerators(prng, instr.info, instr.operands, isCpuid ? &cpuidSweep : nullptr);
 
         if (isCpuid)
         {
@@ -2023,14 +2464,14 @@ namespace x86Tester::Generator
             while (!cpuidSweep.exhausted())
             {
                 TestCaseEntry input{};
-                advanceInputs(ctx, prng, inputGenerators, instr, input, 2);
+                advanceInputs(ctx, prng, inputGenerators, instr.info, instr.operands, input, 2);
                 if (!ctx.execute())
                     return;
                 if (ctx.getExecutionStatus() != Execution::ExecutionStatus::Success)
                     continue;
 
                 TestCaseEntry outA{};
-                captureOutputs(ctx, instr, outA);
+                captureOutputs(ctx, instr.info, instr.operands, outA);
                 input.outputRegs = std::move(outA.outputRegs);
                 input.outputFlags = outA.outputFlags;
                 testCase.entries.push_back(std::move(input));
@@ -2038,12 +2479,12 @@ namespace x86Tester::Generator
             return;
         }
 
-        sfl::static_flat_set<ZydisRegister, 10> readRoots;
-        for (const auto reg : getRegsRead(instr))
+        sfl::static_flat_set<ZydisRegister, kMaxInstrRegs> readRoots;
+        for (const auto reg : getRegsRead(instr.info, instr.operands))
             readRoots.insert(getRootReg(instr.info.machine_mode, reg));
 
         bool needTwoRuns = false;
-        for (const auto reg : getRegsModified(instr))
+        for (const auto reg : getRegsModified(instr.info, instr.operands))
         {
             if (readRoots.count(getRootReg(instr.info.machine_mode, reg)) == 0)
             {
@@ -2059,6 +2500,8 @@ namespace x86Tester::Generator
                     return ExceptionType::DivideError;
                 case Execution::ExecutionStatus::ExceptionIntOverflow:
                     return ExceptionType::IntegerOverflow;
+                case Execution::ExecutionStatus::ExceptionGeneralProtection:
+                    return ExceptionType::GeneralProtection;
             }
             return ExceptionType::None;
         };
@@ -2070,11 +2513,61 @@ namespace x86Tester::Generator
             0xAAAAAAAAAAAAAAAAull, 0x0123456789ABCDEFull, 0x8000000000000001ull, 0x00000000FFFFFFFFull,
         };
         const bool memActive = memInfo.present();
-        const std::uint64_t stackWindow = memSweep ? ctx.getStackWindow() : 0;
+        const std::uint64_t stackWindow = memActive ? ctx.getStackWindow() : 0;
         std::array<std::uint64_t, 2> memAddr{};
         for (std::size_t k = 0; k < memInfo.ops.size(); ++k)
             memAddr[k] = memInfo.ops[k].kind == MemKind::Disp ? static_cast<std::uint64_t>(memInfo.ops[k].disp)
                                                               : (stackWindow + k * 128);
+
+        const bool isEnter = instr.info.mnemonic == ZYDIS_MNEMONIC_ENTER;
+        const std::size_t enterLevel = isEnter ? (instr.operands[1].imm.value.u & 0x1F) : 0;
+        const std::size_t enterElem = instr.info.operand_width / 8;
+        const std::uint64_t enterFrame = stackWindow + 512;
+        const std::size_t enterReadSize = enterLevel > 1 ? enterElem * (enterLevel - 1) : 0;
+
+        const bool loadsMxcsr = instr.info.mnemonic == ZYDIS_MNEMONIC_LDMXCSR || instr.info.mnemonic == ZYDIS_MNEMONIC_VLDMXCSR;
+        const bool mxcsrSweep = accessesMxcsr(instr.info.mnemonic);
+        const bool nearBranch = isNearBranch(instr.info);
+        const bool pcmpStrImplicit = (instr.info.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI
+                                      || instr.info.mnemonic == ZYDIS_MNEMONIC_PCMPISTRM
+                                      || instr.info.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRI
+                                      || instr.info.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRM)
+            && instr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instr.operands[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
+            && !(instr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                 && instr.operands[1].reg.value == instr.operands[0].reg.value);
+        const bool pcmpStrSelfRanges = (instr.info.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI
+                                        || instr.info.mnemonic == ZYDIS_MNEMONIC_PCMPISTRM
+                                        || instr.info.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRI
+                                        || instr.info.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRM)
+            && instr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+            && instr.operands[1].reg.value == instr.operands[0].reg.value
+            && instr.operands[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ((instr.operands[2].imm.value.u >> 2) & 3) == 1;
+        const std::size_t mxcsrSweepCount = loadsMxcsr ? Detail::kMxcsrLoadValues.size() : Detail::kMxcsrValues.size();
+        std::vector<std::vector<InputGenerator>> memGens(memInfo.ops.size());
+        for (std::size_t k = 0; k < memInfo.ops.size(); ++k)
+        {
+            const auto& mo = memInfo.ops[k];
+            if (mo.kind != MemKind::Disp && mo.kind != MemKind::Reg && mo.kind != MemKind::Vsib)
+                continue;
+            if (loadsMxcsr && mo.reads)
+            {
+                memGens[k].emplace_back(&Detail::kMxcsrLoadValues, prng);
+                continue;
+            }
+            const std::size_t bits = mo.regionSize() * 8;
+            if (bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 80 || bits == 128 || bits == 256 || bits == 512)
+            {
+                memGens[k].emplace_back(bits, prng);
+                continue;
+            }
+            std::size_t remaining = mo.regionSize();
+            while (remaining > 0)
+            {
+                const std::size_t chunk = remaining >= 8 ? 8 : remaining >= 4 ? 4 : remaining >= 2 ? 2 : 1;
+                memGens[k].emplace_back(chunk * 8, prng);
+                remaining -= chunk;
+            }
+        }
 
         std::vector<bool> satisfied(testMatrix.size(), false);
         std::size_t satisfiedCount = 0;
@@ -2083,22 +2576,35 @@ namespace x86Tester::Generator
         bool illegalInstr = false;
 
         while ((satisfiedCount < testMatrix.size() || (x87Sweep && iteration < Detail::kX87ControlWords.size())
-                   || (memSweep && iteration < kMemSweepValues.size()))
-            && iteration <= maxAttempts && !illegalInstr)
+                || (memSweep && iteration < kMemSweepValues.size()) || (mxcsrSweep && iteration < mxcsrSweepCount))
+               && iteration <= maxAttempts && !illegalInstr)
         {
             TestCaseEntry input{};
-            advanceInputs(ctx, prng, inputGenerators, instr, input, iteration);
+            advanceInputs(ctx, prng, inputGenerators, instr.info, instr.operands, input, iteration);
 
             if (memSweep)
             {
                 for (std::size_t k = 0; k < memInfo.ops.size(); ++k)
                 {
                     const auto& mo = memInfo.ops[k];
-                    if (mo.kind != MemKind::Stack && mo.kind != MemKind::String)
+                    if (mo.kind != MemKind::Stack && mo.kind != MemKind::String && mo.kind != MemKind::Frame)
                         continue;
                     std::array<std::uint8_t, 8> ptrBytes{};
                     std::memcpy(ptrBytes.data(), &memAddr[k], sizeof(memAddr[k]));
                     input.inputRegs[mo.base] = RegTestData(ptrBytes.begin(), ptrBytes.end());
+                }
+                if (enterReadSize != 0)
+                {
+                    std::array<std::uint8_t, 8> ptrBytes{};
+                    std::memcpy(ptrBytes.data(), &enterFrame, sizeof(enterFrame));
+                    input.inputRegs[ZYDIS_REGISTER_RBP] = RegTestData(ptrBytes.begin(), ptrBytes.end());
+                    RegTestData frame(enterReadSize);
+                    for (std::size_t off = 0; off < enterReadSize; off += 8)
+                    {
+                        const std::uint64_t value = kMemSweepValues[(iteration + off / 8) % kMemSweepValues.size()];
+                        std::memcpy(frame.data() + off, &value, std::min<std::size_t>(8, enterReadSize - off));
+                    }
+                    input.inputMem[enterFrame - enterReadSize] = std::move(frame);
                 }
             }
             if (memActive)
@@ -2106,12 +2612,183 @@ namespace x86Tester::Generator
                 for (std::size_t k = 0; k < memInfo.ops.size(); ++k)
                 {
                     const auto& mo = memInfo.ops[k];
+                    const auto setPtr = [&](ZydisRegister reg, std::uint64_t value) {
+                        std::array<std::uint8_t, 8> ptrBytes{};
+                        std::memcpy(ptrBytes.data(), &value, sizeof(value));
+                        input.inputRegs[reg] = RegTestData(ptrBytes.begin(), ptrBytes.end());
+                    };
+                    if (mo.kind == MemKind::Reg)
+                    {
+                        const auto [baseValue, indexValue] = regMemPointers(mo, memAddr[k]);
+                        if (mo.base != ZYDIS_REGISTER_NONE)
+                            setPtr(mo.base, baseValue);
+                        if (mo.index != ZYDIS_REGISTER_NONE)
+                            setPtr(mo.index, indexValue);
+                    }
+                    if (mo.kind == MemKind::Vsib)
+                    {
+                        if (mo.base != ZYDIS_REGISTER_NONE)
+                            setPtr(mo.base, memAddr[k] - static_cast<std::uint64_t>(mo.disp));
+                        const std::size_t indexBytes = ZydisRegisterGetWidth(mode, mo.index) / 8;
+                        const auto bytes = vsibIndexBytes(mo, memAddr[k], indexBytes);
+                        input.inputRegs[mo.index] = RegTestData(bytes.begin(), bytes.end());
+                    }
+                    if (mo.bitOffsetReg != ZYDIS_REGISTER_NONE)
+                    {
+                        if (auto it = input.inputRegs.find(mo.bitOffsetReg); it != input.inputRegs.end())
+                        {
+                            const std::size_t widthBytes = std::min<std::size_t>(mo.bitOffsetBits / 8, it->second.size());
+                            std::uint64_t raw = 0;
+                            std::memcpy(&raw, it->second.data(), widthBytes);
+                            const std::int64_t span = static_cast<std::int64_t>(
+                                (mo.extentBefore + mo.size + mo.extentAfter) * 8);
+                            const std::int64_t value = static_cast<std::int64_t>(raw % static_cast<std::uint64_t>(span))
+                                - static_cast<std::int64_t>(mo.extentBefore * 8);
+                            std::memcpy(it->second.data(), &value, widthBytes);
+                        }
+                    }
+                    if (mo.kind == MemKind::Disp || mo.kind == MemKind::Reg || mo.kind == MemKind::Vsib)
+                    {
+                        RegTestData bytes(mo.regionSize());
+                        if (!loadsMxcsr && iteration == 0)
+                            std::fill(bytes.begin(), bytes.end(), std::uint8_t{ 0x00 });
+                        else if (!loadsMxcsr && iteration == 1)
+                            std::fill(bytes.begin(), bytes.end(), std::uint8_t{ 0xFF });
+                        else
+                        {
+                            std::size_t off = 0;
+                            for (const auto& gen : memGens[k])
+                            {
+                                const auto data = gen.current();
+                                const std::size_t n = std::min(data.size(), bytes.size() - off);
+                                std::memcpy(bytes.data() + off, data.data(), n);
+                                off += n;
+                            }
+                        }
+                        if (loadsMxcsr || inputGenerators.empty() || ((iteration + 1) % 3 != 0 && iteration % 7 != 5))
+                        {
+                            for (auto& gen : memGens[k])
+                                gen.advance();
+                        }
+                        input.inputMem[memAddr[k] - mo.extentBefore] = std::move(bytes);
+                        continue;
+                    }
                     if (!mo.reads)
                         continue;
                     const std::size_t vidx = (iteration % 2 == 0) ? iteration : (iteration + k);
                     const std::uint64_t value = kMemSweepValues[vidx % kMemSweepValues.size()];
-                    input.inputMem[memAddr[k]] = RegTestData(reinterpret_cast<const std::uint8_t*>(&value),
-                        reinterpret_cast<const std::uint8_t*>(&value) + mo.size);
+                    input.inputMem[memAddr[k]] = RegTestData(
+                        reinterpret_cast<const std::uint8_t*>(&value), reinterpret_cast<const std::uint8_t*>(&value) + mo.size);
+                }
+            }
+
+            if (nearBranch)
+            {
+                const std::uint64_t target = kBranchTargets[iteration % std::size(kBranchTargets)];
+                const auto& op0 = instr.operands[0];
+                if (op0.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT)
+                {
+                    const auto targetRoot = getRootReg(mode, op0.reg.value);
+                    const bool usedByMemory = std::any_of(memInfo.ops.begin(), memInfo.ops.end(), [&](const MemOperand& mo) {
+                        return mo.base == targetRoot || mo.index == targetRoot;
+                    });
+                    if (!usedByMemory)
+                    {
+                        std::array<std::uint8_t, 8> targetBytes{};
+                        std::memcpy(targetBytes.data(), &target, sizeof(target));
+                        input.inputRegs[targetRoot] = RegTestData(targetBytes.begin(), targetBytes.end());
+                    }
+                }
+                for (std::size_t k = 0; k < memInfo.ops.size(); ++k)
+                {
+                    const auto& mo = memInfo.ops[k];
+                    const bool targetMem = (mo.kind == MemKind::Disp || mo.kind == MemKind::Reg) && mo.reads;
+                    const bool returnMem = mo.kind == MemKind::Stack && mo.reads
+                        && instr.info.meta.category == ZYDIS_CATEGORY_RET;
+                    if (!targetMem && !returnMem)
+                        continue;
+                    const auto it = input.inputMem.find(memAddr[k] - mo.extentBefore);
+                    if (it != input.inputMem.end() && it->second.size() >= sizeof(target))
+                        std::memcpy(it->second.data(), &target, sizeof(target));
+                }
+            }
+
+            if (pcmpStrImplicit && iteration >= 2 && (iteration % 4) == 3)
+            {
+                const std::size_t elem = (instr.operands[2].imm.value.u & 1) ? 2 : 1;
+                const std::size_t maxLen = 16 / elem;
+                const std::size_t step = iteration / 4;
+                const std::size_t needleLen = 1 + step % 3;
+                const std::size_t offset = (step / 3) % maxLen;
+                const auto needleReg = getRootReg(mode, instr.operands[0].reg.value);
+                RegTestData* needle = nullptr;
+                RegTestData* haystack = nullptr;
+                if (auto it = input.inputRegs.find(needleReg); it != input.inputRegs.end())
+                    needle = &it->second;
+                if (instr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER)
+                {
+                    if (auto it = input.inputRegs.find(getRootReg(mode, instr.operands[1].reg.value));
+                        it != input.inputRegs.end())
+                        haystack = &it->second;
+                }
+                else if (!memInfo.ops.empty())
+                {
+                    if (auto it = input.inputMem.find(memAddr[0]); it != input.inputMem.end())
+                        haystack = &it->second;
+                }
+                if (needle != nullptr && haystack != nullptr && needle->size() >= 16 && haystack->size() >= 16)
+                {
+                    const auto getElem = [&](const RegTestData& d, std::size_t i) {
+                        std::uint16_t v = 0;
+                        std::memcpy(&v, d.data() + i * elem, elem);
+                        return v;
+                    };
+                    const auto setElem = [&](RegTestData& d, std::size_t i, std::uint16_t v) {
+                        std::memcpy(d.data() + i * elem, &v, elem);
+                    };
+                    for (std::size_t j = 0; j < needleLen; ++j)
+                    {
+                        if (getElem(*needle, j) == 0)
+                            setElem(*needle, j, static_cast<std::uint16_t>(j + 1));
+                    }
+                    if (needleLen < maxLen)
+                        setElem(*needle, needleLen, 0);
+                    for (std::size_t j = 0; j < offset; ++j)
+                    {
+                        auto v = getElem(*haystack, j);
+                        if (v == 0 || v == getElem(*needle, 0))
+                            v = static_cast<std::uint16_t>(getElem(*needle, 0) ^ 0x5A);
+                        if (v == 0)
+                            v = 0x33;
+                        setElem(*haystack, j, v);
+                    }
+                    for (std::size_t j = 0; j < needleLen && offset + j < maxLen; ++j)
+                        setElem(*haystack, offset + j, getElem(*needle, j));
+                }
+            }
+
+            if (pcmpStrSelfRanges && iteration >= 2 && (iteration % 4) == 3)
+            {
+                const bool words = (instr.operands[2].imm.value.u & 1) != 0;
+                const std::size_t elem = words ? 2 : 1;
+                const std::size_t maxLen = 16 / elem;
+                const std::size_t pair = (iteration / 4) % (maxLen / 2);
+                const auto it = input.inputRegs.find(getRootReg(mode, instr.operands[0].reg.value));
+                if (it != input.inputRegs.end() && it->second.size() >= 16)
+                {
+                    const auto setElem = [&](std::size_t i, std::uint16_t v) {
+                        std::memcpy(it->second.data() + i * elem, &v, elem);
+                    };
+                    const std::uint16_t scale = words ? 0x100 : 1;
+                    for (std::size_t k = 0; k < pair; ++k)
+                    {
+                        setElem(2 * k, static_cast<std::uint16_t>(0x20 * scale));
+                        setElem(2 * k + 1, static_cast<std::uint16_t>(0x10 * scale));
+                    }
+                    setElem(2 * pair, static_cast<std::uint16_t>(0x70 * scale));
+                    setElem(2 * pair + 1, static_cast<std::uint16_t>(0x70 * scale + 1));
+                    if (2 * pair + 2 < maxLen)
+                        setElem(2 * pair + 2, 0);
                 }
             }
 
@@ -2122,7 +2799,7 @@ namespace x86Tester::Generator
             TestCaseEntry outA{};
             TestCaseEntry outB{};
 
-            presetModifiedRegs(mode, ctx, instr, needTwoRuns ? 0xFF : 0x00);
+            presetModifiedRegs(mode, ctx, instr.info, instr.operands, needTwoRuns ? 0xFF : 0x00);
             reapplyInputs(ctx, input);
             if (memActive)
             {
@@ -2143,7 +2820,7 @@ namespace x86Tester::Generator
             }
             if (statusA == Execution::ExecutionStatus::Success)
             {
-                captureOutputs(ctx, instr, outA);
+                captureOutputs(ctx, instr.info, instr.operands, outA);
                 if (memActive)
                 {
                     for (std::size_t k = 0; k < memInfo.ops.size(); ++k)
@@ -2151,10 +2828,15 @@ namespace x86Tester::Generator
                         const auto& mo = memInfo.ops[k];
                         if (!mo.writes)
                             continue;
-                        const std::uint64_t waddr = mo.kind == MemKind::Stack
-                            ? ctx.getRegValue<std::uint64_t>(ZYDIS_REGISTER_RSP)
-                            : memAddr[k];
-                        const auto memBytes = ctx.readMemory(waddr, mo.size);
+                        std::uint64_t waddr = mo.kind == MemKind::Stack ? ctx.getRegValue<std::uint64_t>(ZYDIS_REGISTER_RSP)
+                                                                        : memAddr[k] - mo.extentBefore;
+                        std::size_t wsize = mo.kind == MemKind::Stack ? mo.size : mo.regionSize();
+                        if (mo.kind == MemKind::Stack && isEnter)
+                        {
+                            wsize = enterElem * (enterLevel == 0 ? 1 : enterLevel + 1);
+                            waddr = memAddr[k] - wsize;
+                        }
+                        const auto memBytes = ctx.readMemory(waddr, wsize);
                         outA.outputMem[waddr] = RegTestData(memBytes.begin(), memBytes.end());
                     }
                 }
@@ -2165,7 +2847,7 @@ namespace x86Tester::Generator
                     entry.outputFlags = outA.outputFlags;
                     testCase.entries.push_back(std::move(entry));
                 }
-                if (memSweep)
+                if (memSweep || mxcsrSweep)
                 {
                     TestCaseEntry entry = input;
                     entry.outputRegs = outA.outputRegs;
@@ -2174,12 +2856,24 @@ namespace x86Tester::Generator
                     testCase.entries.push_back(std::move(entry));
                 }
             }
+            else if (mxcsrSweep && statusA == Execution::ExecutionStatus::ExceptionGeneralProtection)
+            {
+                TestCaseEntry entry = input;
+                entry.exceptionType = ExceptionType::GeneralProtection;
+                testCase.entries.push_back(std::move(entry));
+            }
 
             auto statusB = statusA;
             if (needTwoRuns)
             {
-                presetModifiedRegs(mode, ctx, instr, 0x00);
+                presetModifiedRegs(mode, ctx, instr.info, instr.operands, 0x00);
                 reapplyInputs(ctx, input);
+                if (memActive)
+                {
+                    ctx.fillStackWindow();
+                    for (const auto& [addr, bytes] : input.inputMem)
+                        ctx.writeMemory(addr, bytes);
+                }
                 if (!ctx.execute())
                 {
                     Logging::println("Failed to execute instruction");
@@ -2192,7 +2886,7 @@ namespace x86Tester::Generator
                     break;
                 }
                 if (statusB == Execution::ExecutionStatus::Success)
-                    captureOutputs(ctx, instr, outB);
+                    captureOutputs(ctx, instr.info, instr.operands, outB);
             }
             else
             {
@@ -2223,6 +2917,26 @@ namespace x86Tester::Generator
 
                 if (statusA != Execution::ExecutionStatus::Success || statusB != Execution::ExecutionStatus::Success)
                     continue;
+
+                if (tb.memIndex >= 0)
+                {
+                    const auto memIdx = static_cast<std::size_t>(tb.memIndex);
+                    const auto itMem = outA.outputMem.find(memAddr[memIdx] - memInfo.ops[memIdx].extentBefore);
+                    if (itMem == outA.outputMem.end() || static_cast<std::size_t>(tb.bitPos / 8) >= itMem->second.size())
+                        continue;
+                    const int bit = (itMem->second[tb.bitPos / 8] >> (tb.bitPos % 8)) & 1;
+                    if (bit == tb.expectedBitValue)
+                    {
+                        TestCaseEntry entry = input;
+                        entry.outputRegs = outA.outputRegs;
+                        entry.outputFlags = outA.outputFlags;
+                        entry.outputMem = outA.outputMem;
+                        testCase.entries.push_back(std::move(entry));
+                        satisfied[t] = true;
+                        satisfiedCount++;
+                    }
+                    continue;
+                }
 
                 if (tb.mask != 0)
                 {
@@ -2290,7 +3004,7 @@ namespace x86Tester::Generator
             return;
         }
 
-        const auto flagsModified = getFlagsModified(instr);
+        const auto flagsModified = getFlagsModified(instr.info);
         if (flagsModified != 0 && !memActive)
         {
             const std::size_t baseCount = testCase.entries.size();
@@ -2312,7 +3026,7 @@ namespace x86Tester::Generator
                     input.outputRegs.clear();
                     input.outputFlags.reset();
 
-                    presetModifiedRegs(mode, ctx, instr, needTwoRuns ? 0xFF : 0x00);
+                    presetModifiedRegs(mode, ctx, instr.info, instr.operands, needTwoRuns ? 0xFF : 0x00);
                     reapplyInputs(ctx, input);
                     if (!ctx.execute())
                     {
@@ -2323,7 +3037,7 @@ namespace x86Tester::Generator
                         continue;
 
                     TestCaseEntry out{};
-                    captureOutputs(ctx, instr, out);
+                    captureOutputs(ctx, instr.info, instr.operands, out);
                     input.outputRegs = std::move(out.outputRegs);
                     input.outputFlags = out.outputFlags;
                     testCase.entries.push_back(std::move(input));
@@ -2364,7 +3078,8 @@ namespace x86Tester::Generator
             for (std::size_t b = 0; b < bits; ++b)
             {
                 const std::uint64_t value = (data[b / 8] >> (b % 8)) & 1;
-                facts.push_back(0xA000000000000000ull | (static_cast<std::uint64_t>(b) << 1) | value);
+                facts.push_back(
+                    0xA000000000000000ull | ((addr & 0xFFFFull) << 32) | (static_cast<std::uint64_t>(b) << 1) | value);
             }
         }
         for (const auto& [addr, data] : entry.inputMem)
@@ -2373,7 +3088,8 @@ namespace x86Tester::Generator
             for (std::size_t b = 0; b < bits; ++b)
             {
                 const std::uint64_t value = (data[b / 8] >> (b % 8)) & 1;
-                facts.push_back(0xF000000000000000ull | (static_cast<std::uint64_t>(b) << 1) | value);
+                facts.push_back(
+                    0xF000000000000000ull | ((addr & 0xFFFFull) << 32) | (static_cast<std::uint64_t>(b) << 1) | value);
             }
         }
         if (entry.outputFlags)
@@ -2391,8 +3107,7 @@ namespace x86Tester::Generator
             {
                 const std::uint64_t inBit = (*entry.inputFlags >> i) & 1;
                 const std::uint64_t outBit = (*entry.outputFlags >> i) & 1;
-                facts.push_back(
-                    0xB000000000000000ull | (static_cast<std::uint64_t>(i) << 2) | (inBit << 1) | outBit);
+                facts.push_back(0xB000000000000000ull | (static_cast<std::uint64_t>(i) << 2) | (inBit << 1) | outBit);
             }
         }
         if (entry.exceptionType)
@@ -2405,6 +3120,17 @@ namespace x86Tester::Generator
             std::memcpy(&cw, it->second.data(), std::min<std::size_t>(2, it->second.size()));
             facts.push_back(0xC000000000000000ull | cw);
         }
+        const auto readU32 = [](const RegTestData& data) {
+            std::uint32_t v = 0;
+            std::memcpy(&v, data.data(), std::min<std::size_t>(sizeof(v), data.size()));
+            return static_cast<std::uint64_t>(v);
+        };
+        if (const auto it = entry.inputRegs.find(ZYDIS_REGISTER_MXCSR); it != entry.inputRegs.end())
+            facts.push_back(0x9000000000000000ull | readU32(it->second));
+        if (const auto it = entry.outputRegs.find(ZYDIS_REGISTER_MXCSR); it != entry.outputRegs.end())
+            facts.push_back(0x9100000000000000ull | readU32(it->second));
+        if (entry.exceptionType && !entry.inputMem.empty())
+            facts.push_back(0x9200000000000000ull | readU32(entry.inputMem.begin()->second));
         if (const auto it = entry.outputRegs.find(ZYDIS_REGISTER_X87STATUS); it != entry.outputRegs.end())
         {
             std::uint16_t sw = 0;
@@ -2512,7 +3238,9 @@ namespace x86Tester::Generator
             const auto& v = dv.operands[i];
             if (r.type == ZYDIS_OPERAND_TYPE_REGISTER && v.type == ZYDIS_OPERAND_TYPE_REGISTER)
                 rootMap[getRootReg(mode, r.reg.value)] = getRootReg(mode, v.reg.value);
-            else if (r.type == ZYDIS_OPERAND_TYPE_MEMORY && v.type == ZYDIS_OPERAND_TYPE_MEMORY)
+            else if (
+                r.type == ZYDIS_OPERAND_TYPE_MEMORY && v.type == ZYDIS_OPERAND_TYPE_MEMORY && !isRegBasedMemOperand(r)
+                && !isRegBasedMemOperand(v))
             {
                 if (r.mem.base != ZYDIS_REGISTER_NONE && v.mem.base != ZYDIS_REGISTER_NONE)
                     rootMap[getRootReg(mode, r.mem.base)] = getRootReg(mode, v.mem.base);
@@ -2531,16 +3259,45 @@ namespace x86Tester::Generator
             regs = std::move(next);
         };
 
+        const auto repMem = getMemInfo(dr.info, dr.operands);
+        const auto varMem = getMemInfo(dv.info, dv.operands);
+
         for (auto& entry : out.entries)
         {
+            for (const auto& mo : repMem.ops)
+            {
+                if (mo.kind != MemKind::Reg)
+                    continue;
+                if (mo.base != ZYDIS_REGISTER_NONE)
+                    entry.inputRegs.erase(mo.base);
+                if (mo.index != ZYDIS_REGISTER_NONE)
+                    entry.inputRegs.erase(mo.index);
+            }
+
             remap(entry.inputRegs);
             remap(entry.outputRegs);
+
+            for (std::size_t k = 0; k < varMem.ops.size(); ++k)
+            {
+                const auto& mo = varMem.ops[k];
+                if (mo.kind != MemKind::Reg)
+                    continue;
+                const auto [baseValue, indexValue] = regMemPointers(mo, Execution::kMemoryWindowAddress + k * 128);
+                const auto setPtr = [&](ZydisRegister reg, std::uint64_t value) {
+                    std::array<std::uint8_t, 8> ptrBytes{};
+                    std::memcpy(ptrBytes.data(), &value, sizeof(value));
+                    entry.inputRegs[reg] = RegTestData(ptrBytes.begin(), ptrBytes.end());
+                };
+                if (mo.base != ZYDIS_REGISTER_NONE)
+                    setPtr(mo.base, baseValue);
+                if (mo.index != ZYDIS_REGISTER_NONE)
+                    setPtr(mo.index, indexValue);
+            }
         }
         return out;
     }
 
-    std::vector<InstrTestGroup> generateGroupedTestData(
-        ZydisMachineMode mode, const InstructionEntries& instrs, ProgressReportFn reporter)
+    std::vector<std::vector<std::uint32_t>> groupInstructions(ZydisMachineMode mode, const InstructionEntries& instrs)
     {
         std::unordered_map<std::string, std::vector<std::uint32_t>> groups;
         for (const auto off : instrs.entryOffsets)
@@ -2550,7 +3307,7 @@ namespace x86Tester::Generator
             ZydisDisassembledInstruction d{};
             std::string key;
             if (ZYAN_SUCCESS(ZydisDisassembleIntel(mode, 0, data, length, &d)))
-                key = behaviorKey(d);
+                key = behaviorKey(d.info, d.operands);
             else
                 key = "?" + std::to_string(off);
             groups[std::move(key)].push_back(off);
@@ -2560,27 +3317,41 @@ namespace x86Tester::Generator
         groupList.reserve(groups.size());
         for (auto& [k, v] : groups)
             groupList.push_back(std::move(v));
+        return groupList;
+    }
+
+    std::vector<InstrTestGroup> generateGroupTestData(
+        ZydisMachineMode mode, const InstructionEntries& instrs, std::span<const std::uint32_t> grp)
+    {
+        const auto repOff = grp[0];
+        const std::span<const std::uint8_t> repSpan{ instrs.instrData.data() + repOff + 1, instrs.instrData[repOff] };
+        InstrTestGroup rep = generateInstructionTestData(mode, repSpan);
+
+        std::vector<InstrTestGroup> local;
+        local.push_back(rep);
+        if (!rep.illegalInstruction && !rep.entries.empty())
+        {
+            for (std::size_t i = 1; i < grp.size(); ++i)
+            {
+                const auto vOff = grp[i];
+                const std::span<const std::uint8_t> vSpan{ instrs.instrData.data() + vOff + 1, instrs.instrData[vOff] };
+                local.push_back(relabelGroup(mode, rep, repSpan, vSpan));
+            }
+        }
+        return local;
+    }
+
+    std::vector<InstrTestGroup> generateGroupedTestData(
+        ZydisMachineMode mode, const InstructionEntries& instrs, ProgressReportFn reporter)
+    {
+        const auto groupList = groupInstructions(mode, instrs);
 
         std::vector<InstrTestGroup> result;
         std::mutex mtx;
         std::atomic<std::size_t> progress{ 0 };
 
         parallelForEach(groupList.begin(), groupList.end(), [&](const std::vector<std::uint32_t>& grp) {
-            const auto repOff = grp[0];
-            const std::span<const std::uint8_t> repSpan{ instrs.instrData.data() + repOff + 1, instrs.instrData[repOff] };
-            InstrTestGroup rep = generateInstructionTestData(mode, repSpan);
-
-            std::vector<InstrTestGroup> local;
-            local.push_back(rep);
-            if (!rep.illegalInstruction && !rep.entries.empty())
-            {
-                for (std::size_t i = 1; i < grp.size(); ++i)
-                {
-                    const auto vOff = grp[i];
-                    const std::span<const std::uint8_t> vSpan{ instrs.instrData.data() + vOff + 1, instrs.instrData[vOff] };
-                    local.push_back(relabelGroup(mode, rep, repSpan, vSpan));
-                }
-            }
+            auto local = generateGroupTestData(mode, instrs, grp);
 
             {
                 std::lock_guard<std::mutex> lock(mtx);

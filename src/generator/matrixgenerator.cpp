@@ -17,6 +17,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <immintrin.h>
 #include <memory>
 #include <random>
 #include <sfl/small_flat_set.hpp>
@@ -30,17 +31,22 @@ extern "C" {
 
 namespace x86Tester::Generator
 {
-    static sfl::small_vector<ExceptionType, 5> getExceptions(const ZydisDisassembledInstruction& instr)
+    static sfl::small_vector<ExceptionType, 5> getExceptions(const ZydisDecodedInstruction& instr)
     {
         sfl::small_vector<ExceptionType, 5> res;
 
-        switch (instr.info.mnemonic)
+        switch (instr.mnemonic)
         {
             case ZYDIS_MNEMONIC_DIV:
             case ZYDIS_MNEMONIC_IDIV:
                 // #DE
                 res.push_back(ExceptionType::DivideError);
                 res.push_back(ExceptionType::IntegerOverflow);
+                break;
+            case ZYDIS_MNEMONIC_LDMXCSR:
+            case ZYDIS_MNEMONIC_VLDMXCSR:
+            case ZYDIS_MNEMONIC_XEND:
+                res.push_back(ExceptionType::GeneralProtection);
                 break;
         }
 
@@ -63,15 +69,15 @@ namespace x86Tester::Generator
         }
     };
 
-    static KnownBits computeKnownReg(const ZydisDisassembledInstruction& instr, unsigned regSize)
+    static KnownBits computeKnownReg(const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands, unsigned regSize)
     {
         KnownBits kb;
 
         if (regSize == 0 || regSize > 64)
             return kb;
 
-        const auto& ops = instr.operands;
-        if (ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER)
+        const auto& ops = operands;
+        if (ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER && ops[0].type != ZYDIS_OPERAND_TYPE_MEMORY)
             return kb;
 
         const std::uint64_t mask = (regSize >= 64) ? ~0ull : ((1ull << regSize) - 1);
@@ -81,10 +87,10 @@ namespace x86Tester::Generator
 
         const bool regDestAndSrcSame = ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value == ops[1].reg.value;
 
-        const unsigned opWidth = instr.info.operand_width;
+        const unsigned opWidth = instr.operand_width;
         const unsigned shiftMask = (opWidth == 64) ? 63u : 31u;
 
-        switch (instr.info.mnemonic)
+        switch (instr.mnemonic)
         {
             case ZYDIS_MNEMONIC_MOV:
                 if (srcIsImm)
@@ -160,7 +166,7 @@ namespace x86Tester::Generator
                 break;
             case ZYDIS_MNEMONIC_LEA:
             {
-                const unsigned addrW = instr.info.address_width;
+                const unsigned addrW = instr.address_width;
                 if (addrW < regSize)
                     kb.zeros |= mask & ~((1ull << addrW) - 1);
 
@@ -235,9 +241,9 @@ namespace x86Tester::Generator
                 if (regSize == 64)
                     kb.zeros |= mask & ~0xFFFFFFFFull;
 
-                const auto destRoot = ZydisRegisterGetLargestEnclosing(instr.info.machine_mode, ops[0].reg.value);
+                const auto destRoot = ZydisRegisterGetLargestEnclosing(instr.machine_mode, ops[0].reg.value);
                 if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                    && ZydisRegisterGetLargestEnclosing(instr.info.machine_mode, ops[1].reg.value) == destRoot)
+                    && ZydisRegisterGetLargestEnclosing(instr.machine_mode, ops[1].reg.value) == destRoot)
                 {
                     unsigned srcOffsetBits = 0;
                     switch (ops[1].reg.value)
@@ -250,7 +256,7 @@ namespace x86Tester::Generator
                             break;
                     }
                     const unsigned srcBytes = ops[1].size / 8;
-                    const unsigned rootWidth = ZydisRegisterGetWidth(instr.info.machine_mode, destRoot);
+                    const unsigned rootWidth = ZydisRegisterGetWidth(instr.machine_mode, destRoot);
 
                     std::uint32_t reachable = 0;
                     for (unsigned i = 0; i < rootWidth; ++i)
@@ -363,6 +369,7 @@ namespace x86Tester::Generator
                 untestMask = C0 | C1 | C2 | C3;
                 break;
             case ZYDIS_MNEMONIC_FNINIT:
+            case ZYDIS_MNEMONIC_FNSAVE:
                 // Resets the FPU: the entire status word becomes 0.
                 zeroMask = 0xFFFFu;
                 untestMask = 0;
@@ -406,10 +413,10 @@ namespace x86Tester::Generator
         }
     }
 
-    static unsigned fpConvZeroLowPerLane(const ZydisDisassembledInstruction& instr, bool& packed)
+    static unsigned fpConvZeroLowPerLane(const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands, bool& packed)
     {
         packed = true;
-        switch (instr.info.mnemonic)
+        switch (instr.mnemonic)
         {
             case ZYDIS_MNEMONIC_CVTDQ2PD:
             case ZYDIS_MNEMONIC_VCVTDQ2PD:
@@ -429,10 +436,10 @@ namespace x86Tester::Generator
             case ZYDIS_MNEMONIC_VCVTUSI2SD:
             {
                 packed = false;
-                const unsigned lowZero = instr.info.mnemonic == ZYDIS_MNEMONIC_VCVTUSI2SD ? 21 : 22;
-                for (std::size_t i = 0; i < instr.info.operand_count; ++i)
+                const unsigned lowZero = instr.mnemonic == ZYDIS_MNEMONIC_VCVTUSI2SD ? 21 : 22;
+                for (std::size_t i = 0; i < instr.operand_count; ++i)
                 {
-                    const auto& op = instr.operands[i];
+                    const auto& op = operands[i];
                     if (op.type == ZYDIS_OPERAND_TYPE_MEMORY)
                         return op.size == 32 ? lowZero : 0;
                     if (op.type == ZYDIS_OPERAND_TYPE_REGISTER)
@@ -499,13 +506,90 @@ namespace x86Tester::Generator
         return m;
     }
 
-    std::vector<TestBitInfo> generateTestMatrix(const ZydisDisassembledInstruction& instr)
+#if defined(_MSC_VER)
+    static void hostFxsave(unsigned char* area)
     {
-        if (getMemInfo(instr).sweep())
+        _fxsave(area);
+    }
+#else
+    __attribute__((target("fxsr"))) static void hostFxsave(unsigned char* area)
+    {
+        __builtin_ia32_fxsave(area);
+    }
+#endif
+
+    static std::uint32_t hostMxcsrMask()
+    {
+        static const std::uint32_t mask = [] {
+            alignas(16) unsigned char area[512]{};
+            hostFxsave(area);
+            std::uint32_t m = 0;
+            std::memcpy(&m, area + 28, sizeof(m));
+            return m != 0 ? m : 0xFFBFu;
+        }();
+        return mask;
+    }
+
+    static void fpuStoreKnownBit(const ZydisDecodedInstruction& instr, unsigned bit, bool& knownZero, bool& knownOne)
+    {
+        const auto inRange = [&](unsigned lo, unsigned hi) { return bit >= lo && bit <= hi; };
+        const auto controlWord = [&](unsigned base) {
+            if (bit == base + 6)
+                knownOne = true;
+            if (bit == base + 7 || inRange(base + 13, base + 15))
+                knownZero = true;
+        };
+
+        switch (instr.mnemonic)
+        {
+            case ZYDIS_MNEMONIC_FNSTCW:
+                controlWord(0);
+                break;
+            case ZYDIS_MNEMONIC_FNSTENV:
+            case ZYDIS_MNEMONIC_FNSAVE:
+                controlWord(0);
+                if (instr.operand_width == 16)
+                {
+                    if (inRange(27, 29) || inRange(48, 111))
+                        knownZero = true;
+                }
+                else
+                {
+                    if (inRange(16, 31) || inRange(48, 63) || inRange(80, 95) || inRange(208, 223))
+                        knownOne = true;
+                    if (inRange(43, 45) || inRange(96, 207))
+                        knownZero = true;
+                }
+                break;
+            case ZYDIS_MNEMONIC_FXSAVE:
+            case ZYDIS_MNEMONIC_FXSAVE64:
+            {
+                controlWord(0);
+                if (inRange(27, 29) || inRange(40, 191) || inRange(208, 223))
+                    knownZero = true;
+                if (inRange(32, 39))
+                    knownOne = true;
+                if (inRange(224, 255))
+                {
+                    if (((hostMxcsrMask() >> (bit - 224)) & 1) != 0)
+                        knownOne = true;
+                    else
+                        knownZero = true;
+                }
+                if (inRange(256, 1279) && ((bit - 256) % 128) >= 80)
+                    knownZero = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<TestBitInfo> generateTestMatrix(const ZydisDecodedInstruction& instr, std::span<const ZydisDecodedOperand> operands)
+    {
+        if (getMemInfo(instr, operands).sweep())
             return {};
 
-        const auto regsRead = getRegsRead(instr);
-        const auto regsModified = getRegsModified(instr);
+        const auto regsRead = getRegsRead(instr, operands);
+        const auto regsModified = getRegsModified(instr, operands);
         const auto flagsModified = getFlagsModified(instr);
         const auto flagsSet1 = getFlagsSet1(instr);
         const auto flagsSet0 = getFlagsSet0(instr);
@@ -514,11 +598,11 @@ namespace x86Tester::Generator
 
         bool regDestAndSrcSame = false;
         ZydisDecodedOperand maskFilteredOps[ZYDIS_MAX_OPERAND_COUNT];
-        const ZydisDecodedOperand* ops = instr.operands;
+        const ZydisDecodedOperand* ops = operands.data();
         bool mergeMasked = false;
         {
             bool hasK0 = false;
-            for (std::size_t i = 0; i < instr.info.operand_count; ++i)
+            for (std::size_t i = 0; i < instr.operand_count; ++i)
                 if (ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER
                     && ZydisRegisterGetClass(ops[i].reg.value) == ZYDIS_REGCLASS_MASK)
                 {
@@ -530,7 +614,7 @@ namespace x86Tester::Generator
             if (hasK0 && !mergeMasked)
             {
                 std::size_t n = 0;
-                for (std::size_t i = 0; i < instr.info.operand_count; ++i)
+                for (std::size_t i = 0; i < instr.operand_count; ++i)
                 {
                     if (ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER
                         && ZydisRegisterGetClass(ops[i].reg.value) == ZYDIS_REGCLASS_MASK)
@@ -580,7 +664,7 @@ namespace x86Tester::Generator
         std::uint64_t gprShlSelfMask = 0;
         std::uint32_t x87ZeroMask = 0;
         std::uint32_t x87UntestMask = 0;
-        computeX87StatusMasks(instr.info.mnemonic, x87ZeroMask, x87UntestMask);
+        computeX87StatusMasks(instr.mnemonic, x87ZeroMask, x87UntestMask);
 
         if (ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
         {
@@ -592,7 +676,7 @@ namespace x86Tester::Generator
         }
 
         // Enhanced semantic checks for specific instructions
-        switch (instr.info.mnemonic)
+        switch (instr.mnemonic)
         {
             case ZYDIS_MNEMONIC_SUB:
             case ZYDIS_MNEMONIC_CMP:
@@ -651,7 +735,7 @@ namespace x86Tester::Generator
                 if (regDestAndSrcSame && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 {
                     const auto predicate = ops[2].imm.value.u & 0x7;
-                    const size_t laneBits = instr.info.mnemonic == ZYDIS_MNEMONIC_CMPSD ? 64 : 32;
+                    const size_t laneBits = instr.mnemonic == ZYDIS_MNEMONIC_CMPSD ? 64 : 32;
                     if (predicate == 0x01)
                         numBitsZero = laneBits;
                     else if (predicate == 0x05)
@@ -678,9 +762,9 @@ namespace x86Tester::Generator
                         allZero = allZero || lo == 0x01 || lo == 0x0C || lo == 0x0E;
                         allOne = allOne || lo == 0x05 || lo == 0x08 || lo == 0x0A;
                     }
-                    const bool scalar = instr.info.mnemonic == ZYDIS_MNEMONIC_VCMPSD
-                        || instr.info.mnemonic == ZYDIS_MNEMONIC_VCMPSS;
-                    const size_t laneBits = (instr.info.mnemonic == ZYDIS_MNEMONIC_VCMPSD) ? 64 : 32;
+                    const bool scalar = instr.mnemonic == ZYDIS_MNEMONIC_VCMPSD
+                        || instr.mnemonic == ZYDIS_MNEMONIC_VCMPSS;
+                    const size_t laneBits = (instr.mnemonic == ZYDIS_MNEMONIC_VCMPSD) ? 64 : 32;
                     if (allZero)
                     {
                         if (scalar)
@@ -741,7 +825,7 @@ namespace x86Tester::Generator
             case ZYDIS_MNEMONIC_CMPXCHG:
             {
                 ZydisRegister acc = ZYDIS_REGISTER_NONE;
-                switch (instr.info.operand_width)
+                switch (instr.operand_width)
                 {
                     case 8:
                         acc = ZYDIS_REGISTER_AL;
@@ -771,6 +855,9 @@ namespace x86Tester::Generator
             case ZYDIS_MNEMONIC_FUCOMI:
                 zfAlwaysOne = regDestAndSrcSame;
                 break;
+            case ZYDIS_MNEMONIC_XTEST:
+                zfAlwaysOne = true;
+                break;
             case ZYDIS_MNEMONIC_PTEST:
             case ZYDIS_MNEMONIC_VPTEST:
             case ZYDIS_MNEMONIC_VTESTPD:
@@ -795,7 +882,16 @@ namespace x86Tester::Generator
                 if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
                     && ops[1].reg.value == ops[2].reg.value)
                 {
-                    gprShlSelfBits = instr.info.operand_width == 64 ? 6 : 5;
+                    gprShlSelfBits = instr.operand_width == 64 ? 6 : 5;
+                    gprShlSelfMask = selfShlReachableMask(gprShlSelfBits);
+                }
+                break;
+            case ZYDIS_MNEMONIC_SHL:
+                if (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                    && ops[1].reg.value == ZYDIS_REGISTER_CL
+                    && ZydisRegisterGetLargestEnclosing(instr.machine_mode, ops[0].reg.value) == ZYDIS_REGISTER_RCX)
+                {
+                    gprShlSelfBits = instr.operand_width == 64 ? 6 : 5;
                     gprShlSelfMask = selfShlReachableMask(gprShlSelfBits);
                 }
                 break;
@@ -805,7 +901,7 @@ namespace x86Tester::Generator
                 {
                     laneOneMask = 0x3FF0000000000000ull;
                     laneOneWidth = 64;
-                    laneOnePacked = instr.info.mnemonic == ZYDIS_MNEMONIC_DIVPD;
+                    laneOnePacked = instr.mnemonic == ZYDIS_MNEMONIC_DIVPD;
                 }
                 break;
             case ZYDIS_MNEMONIC_DIVPS:
@@ -814,7 +910,7 @@ namespace x86Tester::Generator
                 {
                     laneOneMask = 0x3F800000ull;
                     laneOneWidth = 32;
-                    laneOnePacked = instr.info.mnemonic == ZYDIS_MNEMONIC_DIVPS;
+                    laneOnePacked = instr.mnemonic == ZYDIS_MNEMONIC_DIVPS;
                 }
                 break;
             case ZYDIS_MNEMONIC_VDIVPD:
@@ -824,7 +920,7 @@ namespace x86Tester::Generator
                 {
                     laneOneMask = 0x3FF0000000000000ull;
                     laneOneWidth = 64;
-                    laneOnePacked = instr.info.mnemonic == ZYDIS_MNEMONIC_VDIVPD;
+                    laneOnePacked = instr.mnemonic == ZYDIS_MNEMONIC_VDIVPD;
                 }
                 break;
             case ZYDIS_MNEMONIC_VDIVPS:
@@ -834,7 +930,7 @@ namespace x86Tester::Generator
                 {
                     laneOneMask = 0x3F800000ull;
                     laneOneWidth = 32;
-                    laneOnePacked = instr.info.mnemonic == ZYDIS_MNEMONIC_VDIVPS;
+                    laneOnePacked = instr.mnemonic == ZYDIS_MNEMONIC_VDIVPS;
                 }
                 break;
             case ZYDIS_MNEMONIC_DPPD:
@@ -1037,7 +1133,7 @@ namespace x86Tester::Generator
                 if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
                     && ops[1].reg.value == ops[2].reg.value)
                 {
-                    shiftSelfLaneWidth = instr.info.mnemonic == ZYDIS_MNEMONIC_VPSLLVD ? 32 : 64;
+                    shiftSelfLaneWidth = instr.mnemonic == ZYDIS_MNEMONIC_VPSLLVD ? 32 : 64;
                     shiftSelfShl = true;
                     shiftSelfAllLanes = true;
                     shiftSelfMask = selfShlReachableMask(shiftSelfLaneWidth);
@@ -1055,17 +1151,17 @@ namespace x86Tester::Generator
             case ZYDIS_MNEMONIC_VPSLLD:
             case ZYDIS_MNEMONIC_VPSLLQ:
             {
-                const unsigned w = instr.info.mnemonic == ZYDIS_MNEMONIC_VPSLLW
+                const unsigned w = instr.mnemonic == ZYDIS_MNEMONIC_VPSLLW
                     ? 16
-                    : (instr.info.mnemonic == ZYDIS_MNEMONIC_VPSLLD ? 32 : 64);
+                    : (instr.mnemonic == ZYDIS_MNEMONIC_VPSLLD ? 32 : 64);
                 if (ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 {
                     laneLowZeroWidth = w;
                     laneLowZeroBits = std::min<unsigned>(static_cast<unsigned>(ops[2].imm.value.u), w);
                 }
                 else if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
-                    && getEnclosingReg(instr.info.machine_mode, ops[1].reg.value)
-                        == getEnclosingReg(instr.info.machine_mode, ops[2].reg.value))
+                    && getEnclosingReg(instr.machine_mode, ops[1].reg.value)
+                        == getEnclosingReg(instr.machine_mode, ops[2].reg.value))
                 {
                     shiftSelfLaneWidth = w;
                     shiftSelfShl = true;
@@ -1077,17 +1173,17 @@ namespace x86Tester::Generator
             case ZYDIS_MNEMONIC_VPSRLD:
             case ZYDIS_MNEMONIC_VPSRLQ:
             {
-                const unsigned w = instr.info.mnemonic == ZYDIS_MNEMONIC_VPSRLW
+                const unsigned w = instr.mnemonic == ZYDIS_MNEMONIC_VPSRLW
                     ? 16
-                    : (instr.info.mnemonic == ZYDIS_MNEMONIC_VPSRLD ? 32 : 64);
+                    : (instr.mnemonic == ZYDIS_MNEMONIC_VPSRLD ? 32 : 64);
                 if (ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 {
                     laneKeepWidth = w;
                     laneKeepBits = w - std::min<unsigned>(static_cast<unsigned>(ops[2].imm.value.u), w);
                 }
                 else if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
-                    && getEnclosingReg(instr.info.machine_mode, ops[1].reg.value)
-                        == getEnclosingReg(instr.info.machine_mode, ops[2].reg.value))
+                    && getEnclosingReg(instr.machine_mode, ops[1].reg.value)
+                        == getEnclosingReg(instr.machine_mode, ops[2].reg.value))
                 {
                     shiftSelfLaneWidth = w;
                 }
@@ -1096,9 +1192,9 @@ namespace x86Tester::Generator
             case ZYDIS_MNEMONIC_VPSRAW:
             case ZYDIS_MNEMONIC_VPSRAD:
                 if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
-                    && getEnclosingReg(instr.info.machine_mode, ops[1].reg.value)
-                        == getEnclosingReg(instr.info.machine_mode, ops[2].reg.value))
-                    shiftSelfLaneWidth = instr.info.mnemonic == ZYDIS_MNEMONIC_VPSRAW ? 16 : 32;
+                    && getEnclosingReg(instr.machine_mode, ops[1].reg.value)
+                        == getEnclosingReg(instr.machine_mode, ops[2].reg.value))
+                    shiftSelfLaneWidth = instr.mnemonic == ZYDIS_MNEMONIC_VPSRAW ? 16 : 32;
                 break;
             // PMOVZX zero-extends each source element into a wider lane; the bits above the
             // source element width are 0 in every destination lane.
@@ -1160,7 +1256,7 @@ namespace x86Tester::Generator
             case ZYDIS_MNEMONIC_VPMULLD:
                 if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
                     && ops[1].reg.value == ops[2].reg.value)
-                    selfSquareLaneWidth = instr.info.mnemonic == ZYDIS_MNEMONIC_VPMULLW ? 16 : 32;
+                    selfSquareLaneWidth = instr.mnemonic == ZYDIS_MNEMONIC_VPMULLW ? 16 : 32;
                 break;
             // Packed self-add doubles each lane, so the low bit of every lane is 0.
             case ZYDIS_MNEMONIC_PADDB:
@@ -1186,7 +1282,7 @@ namespace x86Tester::Generator
                 if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
                     && ops[1].reg.value == ops[2].reg.value)
                 {
-                    switch (instr.info.mnemonic)
+                    switch (instr.mnemonic)
                     {
                         case ZYDIS_MNEMONIC_VPADDB:
                             selfAddLaneWidth = 8;
@@ -1242,8 +1338,27 @@ namespace x86Tester::Generator
                     }
                 }
                 break;
+            case ZYDIS_MNEMONIC_PCMPISTRI:
+            case ZYDIS_MNEMONIC_VPCMPISTRI:
+                if (regDestAndSrcSame && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
+                    && ((ops[2].imm.value.u >> 3) & 1) != 0 && ((ops[2].imm.value.u >> 4) & 3) == 0)
+                {
+                    cfAlwaysOne = true;
+                    ofAlwaysOne = true;
+                }
+                break;
             case ZYDIS_MNEMONIC_PCMPISTRM:
             case ZYDIS_MNEMONIC_VPCMPISTRM:
+                if (regDestAndSrcSame && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
+                    && ((ops[2].imm.value.u >> 2) & 3) == 3 && ((ops[2].imm.value.u >> 4) & 3) == 0)
+                {
+                    const auto imm = ops[2].imm.value.u;
+                    cfAlwaysOne = true;
+                    ofAlwaysOne = true;
+                    laneOneWidth = ((imm >> 6) & 1) != 0 ? ((imm & 1) ? 16u : 8u) : 1u;
+                    laneOneMask = (laneOneWidth >= 64) ? ~0ull : ((1ull << laneOneWidth) - 1);
+                    laneOnePacked = false;
+                }
                 if (regDestAndSrcSame && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
                     && ((ops[2].imm.value.u >> 2) & 3) == 2)
                 {
@@ -1268,17 +1383,17 @@ namespace x86Tester::Generator
         }
 
         bool fpConvPacked = true;
-        const unsigned fpConvZeroLow = mergeMasked ? 0u : fpConvZeroLowPerLane(instr, fpConvPacked);
+        const unsigned fpConvZeroLow = mergeMasked ? 0u : fpConvZeroLowPerLane(instr, operands, fpConvPacked);
         bool convSignScalar = false;
-        const unsigned convSignLaneWidth = mergeMasked ? 0u : unsignedConvSignLane(instr.info.mnemonic, convSignScalar);
+        const unsigned convSignLaneWidth = mergeMasked ? 0u : unsignedConvSignLane(instr.mnemonic, convSignScalar);
         bool getmantScalar = false;
-        const unsigned getmantLane = mergeMasked ? 0u : getmantExpLane(instr.info.mnemonic, getmantScalar);
+        const unsigned getmantLane = mergeMasked ? 0u : getmantExpLane(instr.mnemonic, getmantScalar);
 
         bool alwaysFaults = false;
-        if (instr.info.mnemonic == ZYDIS_MNEMONIC_DIV || instr.info.mnemonic == ZYDIS_MNEMONIC_IDIV)
+        if (instr.mnemonic == ZYDIS_MNEMONIC_DIV || instr.mnemonic == ZYDIS_MNEMONIC_IDIV)
         {
             ZydisRegister highReg = ZYDIS_REGISTER_NONE;
-            switch (instr.info.operand_width)
+            switch (instr.operand_width)
             {
                 case 8:
                     highReg = ZYDIS_REGISTER_AH;
@@ -1297,20 +1412,54 @@ namespace x86Tester::Generator
                 alwaysFaults = true;
         }
 
-        // Generate test matrix for registers
-        for (auto& regModified : regsModified)
+        struct OutputTarget
         {
+            ZydisRegister reg;
+            std::uint16_t size;
+            std::int8_t memIndex;
+        };
+        sfl::static_vector<OutputTarget, 9> targets;
+        for (const auto reg : regsModified)
+            targets.push_back({ reg, static_cast<std::uint16_t>(ZydisRegisterGetWidth(instr.machine_mode, reg)), -1 });
+        ZydisRegister gatherMaskReg = ZYDIS_REGISTER_NONE;
+        ZydisRegister gatherDestReg = ZYDIS_REGISTER_NONE;
+        unsigned gatherDestBits = 0;
+        {
+            const auto memInfo = getMemInfo(instr, operands);
+            for (std::size_t k = 0; k < memInfo.ops.size(); ++k)
+            {
+                const auto& mo = memInfo.ops[k];
+                if (mo.writes && (mo.kind == MemKind::Disp || mo.kind == MemKind::Reg))
+                    targets.push_back(
+                        { ZYDIS_REGISTER_NONE, static_cast<std::uint16_t>(mo.regionSize() * 8), static_cast<std::int8_t>(k) });
+                if (mo.kind == MemKind::Vsib && ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER
+                    && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER)
+                {
+                    const std::size_t scale = mo.scale != 0 ? mo.scale : 1;
+                    const std::size_t elemSize = mo.size - (mo.vsibCount - 1) * scale;
+                    gatherDestReg = ops[0].reg.value;
+                    gatherMaskReg = ops[2].reg.value;
+                    gatherDestBits = static_cast<unsigned>(mo.vsibCount * elemSize * 8);
+                }
+            }
+        }
+
+        // Generate test matrix for registers
+        for (const auto& target : targets)
+        {
+            const auto regModified = target.reg;
+
             if (alwaysFaults)
                 break;
 
-            if (regModified == ZYDIS_REGISTER_X87CONTROL)
+            if (regModified == ZYDIS_REGISTER_X87CONTROL || regModified == ZYDIS_REGISTER_RIP)
                 continue;
 
-            const auto regSize = ZydisRegisterGetWidth(instr.info.machine_mode, regModified);
-            const auto knownReg = computeKnownReg(instr, regSize);
+            const auto regSize = target.size;
+            const auto knownReg = computeKnownReg(instr, operands, regSize);
 
             auto maxBits = regSize;
-            switch (instr.info.mnemonic)
+            switch (instr.mnemonic)
             {
                 case ZYDIS_MNEMONIC_SETB:
                 case ZYDIS_MNEMONIC_SETBE:
@@ -1331,7 +1480,7 @@ namespace x86Tester::Generator
                     maxBits = 1;
                     break;
                 case ZYDIS_MNEMONIC_LEA:
-                    maxBits = instr.info.address_width;
+                    maxBits = instr.address_width;
                     break;
                 case ZYDIS_MNEMONIC_BSWAP:
                     resultAlwaysZero = regSize <= 16;
@@ -1360,6 +1509,13 @@ namespace x86Tester::Generator
                     break;
                 case ZYDIS_MNEMONIC_INSERTQ:
                     maxBits = 64;
+                    break;
+                case ZYDIS_MNEMONIC_MOVSD:
+                case ZYDIS_MNEMONIC_VMOVSD:
+                case ZYDIS_MNEMONIC_MOVSS:
+                case ZYDIS_MNEMONIC_VMOVSS:
+                    if (ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && ZydisRegisterGetClass(regModified) == ZYDIS_REGCLASS_XMM)
+                        maxBits = ops[1].size;
                     break;
                 case ZYDIS_MNEMONIC_VMOVQ:
                     maxBits = 64;
@@ -1432,26 +1588,26 @@ namespace x86Tester::Generator
                 bool testZero = testRegZero;
                 bool testOne = bitPos >= numBitsZero && !resultAlwaysZero && bitPos < maxBits;
 
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_MOV && inputIsImmediate)
+                if (instr.mnemonic == ZYDIS_MNEMONIC_MOV && inputIsImmediate)
                 {
                     // We know the input value so we will expect those bits.
                     testZero = (ops[1].imm.value.u & (1ULL << bitPos)) == 0;
                     testOne = (ops[1].imm.value.u & (1ULL << bitPos)) != 0;
                 }
-                else if (instr.info.mnemonic == ZYDIS_MNEMONIC_OR && inputIsImmediate)
+                else if (instr.mnemonic == ZYDIS_MNEMONIC_OR && inputIsImmediate)
                 {
                     // If the input bit is not zero then the output bit will never be zero.
                     testZero = (ops[1].imm.value.u & (1ULL << bitPos)) == 0;
                 }
-                else if (instr.info.mnemonic == ZYDIS_MNEMONIC_AND && inputIsImmediate)
+                else if (instr.mnemonic == ZYDIS_MNEMONIC_AND && inputIsImmediate)
                 {
                     // If the input bit is zero then the output bit will never be one.
                     testOne = (ops[1].imm.value.u & (1ULL << bitPos)) != 0;
                 }
-                else if (instr.info.mnemonic == ZYDIS_MNEMONIC_BTR && inputIsImmediate)
+                else if (instr.mnemonic == ZYDIS_MNEMONIC_BTR && inputIsImmediate)
                 {
                     // BTR is just reg[bit] = 0
-                    testOne = ((ops[1].imm.value.u % instr.info.operand_width) != bitPos);
+                    testOne = ((ops[1].imm.value.u % instr.operand_width) != bitPos);
                 }
 
                 if (knownReg.knownOne(bitPos))
@@ -1509,11 +1665,11 @@ namespace x86Tester::Generator
 
                 // Carryless self-square (same source qword for both factors) cancels every cross
                 // term, leaving zeros in all odd bit positions.
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_PCLMULQDQ && regDestAndSrcSame
+                if (instr.mnemonic == ZYDIS_MNEMONIC_PCLMULQDQ && regDestAndSrcSame
                     && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
                     && (ops[2].imm.value.u & 1) == ((ops[2].imm.value.u >> 4) & 1) && (bitPos % 2) == 1)
                     testOne = false;
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_VPCLMULQDQ
+                if (instr.mnemonic == ZYDIS_MNEMONIC_VPCLMULQDQ
                     && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
                     && ops[1].reg.value == ops[2].reg.value && ops[3].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
                     && (ops[3].imm.value.u & 1) == ((ops[3].imm.value.u >> 4) & 1) && (bitPos % 2) == 1)
@@ -1546,64 +1702,66 @@ namespace x86Tester::Generator
                 }
 
                 // FABS clears the sign bit (bit 79) of the 80-bit result; |x| is never negative.
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_FABS && regModified == ZYDIS_REGISTER_ST0 && bitPos == 79)
+                if (instr.mnemonic == ZYDIS_MNEMONIC_FABS && regModified == ZYDIS_REGISTER_ST0 && bitPos == 79)
                     testOne = false;
 
                 // Comparing ST0 with itself is always equal (or unordered if NaN); both set C3=1.
                 if (regModified == ZYDIS_REGISTER_X87STATUS && bitPos == 14 && regDestAndSrcSame
-                    && (instr.info.mnemonic == ZYDIS_MNEMONIC_FCOM || instr.info.mnemonic == ZYDIS_MNEMONIC_FUCOM))
+                    && (instr.mnemonic == ZYDIS_MNEMONIC_FCOM || instr.mnemonic == ZYDIS_MNEMONIC_FUCOM))
                     testZero = false;
 
                 // cos(x) is never 0 or denormal, and invalid/out-of-range inputs give the
                 // indefinite QNaN; every possible result has the integer bit (63) set.
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_FCOS && regModified == ZYDIS_REGISTER_ST0 && bitPos == 63)
+                if (instr.mnemonic == ZYDIS_MNEMONIC_FCOS && regModified == ZYDIS_REGISTER_ST0 && bitPos == 63)
                     testZero = false;
 
                 // ST0/ST0 is always 1.0 (exact) or a NaN; both share the integer bit (63) and
                 // the low exponent bits (64-77), and the exact/NaN result never rounds (C1=0).
                 const bool fdivSelf = regDestAndSrcSame
-                    && (instr.info.mnemonic == ZYDIS_MNEMONIC_FDIV || instr.info.mnemonic == ZYDIS_MNEMONIC_FDIVR);
+                    && (instr.mnemonic == ZYDIS_MNEMONIC_FDIV || instr.mnemonic == ZYDIS_MNEMONIC_FDIVR);
                 if (fdivSelf && regModified == ZYDIS_REGISTER_ST0 && (bitPos == 63 || (bitPos >= 64 && bitPos <= 77)))
                     testZero = false;
 
                 // ST0-ST0 is always +0.0 (exact) or a NaN; like the self-divide, the result
                 // never rounds, so C1 is 0 (but {0.0, NaN} shares no fixed data bits).
                 const bool fsubSelf = regDestAndSrcSame
-                    && (instr.info.mnemonic == ZYDIS_MNEMONIC_FSUB || instr.info.mnemonic == ZYDIS_MNEMONIC_FSUBR);
+                    && (instr.mnemonic == ZYDIS_MNEMONIC_FSUB || instr.mnemonic == ZYDIS_MNEMONIC_FSUBR);
                 if ((fdivSelf || fsubSelf) && regModified == ZYDIS_REGISTER_X87STATUS && bitPos == 9)
                     testOne = false;
 
                 // FNSTSW copies the status word into AX; ES(7), TOP(11-13) and B(15) are
                 // always 0 here, just as in the status word itself.
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_FNSTSW && regModified == ZYDIS_REGISTER_AX
-                    && ((0xB880u >> bitPos) & 1) != 0)
+                if (instr.mnemonic == ZYDIS_MNEMONIC_FNSTSW
+                    && (regModified == ZYDIS_REGISTER_AX || target.memIndex >= 0) && ((0xB880u >> bitPos) & 1) != 0)
                     testOne = false;
 
                 // MPSADBW words are sums of 4 absolute byte differences (<= 1020 < 1024), so the
                 // top 6 bits of each 16-bit lane are always 0.
-                if ((instr.info.mnemonic == ZYDIS_MNEMONIC_MPSADBW || instr.info.mnemonic == ZYDIS_MNEMONIC_VMPSADBW)
+                if ((instr.mnemonic == ZYDIS_MNEMONIC_MPSADBW || instr.mnemonic == ZYDIS_MNEMONIC_VMPSADBW)
                     && (bitPos % 16) >= 10)
                     testOne = false;
 
                 // Self-compare PCMP*STRI in an "equal" mode (equal-any/each/ordered) with LSB
                 // ordering and positive polarity gives index 0 (match at position 0) or maxlen
                 // (zero-length input); only the maxlen bit (4 for bytes, 3 for words) can be set.
-                if ((instr.info.mnemonic == ZYDIS_MNEMONIC_PCMPESTRI || instr.info.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI
-                        || instr.info.mnemonic == ZYDIS_MNEMONIC_VPCMPESTRI
-                        || instr.info.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRI)
+                if ((instr.mnemonic == ZYDIS_MNEMONIC_PCMPESTRI || instr.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI
+                        || instr.mnemonic == ZYDIS_MNEMONIC_VPCMPESTRI
+                        || instr.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRI)
                     && regDestAndSrcSame && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 {
                     const auto imm = ops[2].imm.value.u;
                     const bool lsb = ((imm >> 6) & 1) == 0;
                     const bool notRanges = ((imm >> 2) & 3) != 1;
                     const bool positive = ((imm >> 4) & 3) == 0;
-                    if (lsb && notRanges && positive && bitPos < ((imm & 1) ? 3u : 4u))
+                    const bool implicitEach = ((imm >> 3) & 1) != 0
+                        && (instr.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI || instr.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRI);
+                    if (lsb && notRanges && positive && bitPos < ((imm & 1) ? 3u : 4u) + (implicitEach ? 1u : 0u))
                         testOne = false;
                 }
 
                 // LAHF loads AH from the EFLAGS low byte: bit 1 is reserved-1, bits 3 and 5
                 // are reserved-0.
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_LAHF && regModified == ZYDIS_REGISTER_AH)
+                if (instr.mnemonic == ZYDIS_MNEMONIC_LAHF && regModified == ZYDIS_REGISTER_AH)
                 {
                     if (((0x28u >> bitPos) & 1) != 0)
                         testOne = false;
@@ -1616,13 +1774,13 @@ namespace x86Tester::Generator
                 // lane's top bit (63) is 0 as well.
                 {
                     const bool pmulSelf = (regDestAndSrcSame
-                                           && (instr.info.mnemonic == ZYDIS_MNEMONIC_PMULDQ
-                                               || instr.info.mnemonic == ZYDIS_MNEMONIC_PMULUDQ))
-                        || ((instr.info.mnemonic == ZYDIS_MNEMONIC_VPMULDQ || instr.info.mnemonic == ZYDIS_MNEMONIC_VPMULUDQ)
+                                           && (instr.mnemonic == ZYDIS_MNEMONIC_PMULDQ
+                                               || instr.mnemonic == ZYDIS_MNEMONIC_PMULUDQ))
+                        || ((instr.mnemonic == ZYDIS_MNEMONIC_VPMULDQ || instr.mnemonic == ZYDIS_MNEMONIC_VPMULUDQ)
                             && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
                             && ops[1].reg.value == ops[2].reg.value);
-                    const bool pmulSigned = instr.info.mnemonic == ZYDIS_MNEMONIC_PMULDQ
-                        || instr.info.mnemonic == ZYDIS_MNEMONIC_VPMULDQ;
+                    const bool pmulSigned = instr.mnemonic == ZYDIS_MNEMONIC_PMULDQ
+                        || instr.mnemonic == ZYDIS_MNEMONIC_VPMULDQ;
                     if (pmulSelf && (bitPos % 64) == 1)
                         testOne = false;
                     if (pmulSelf && pmulSigned && (bitPos % 64) == 63)
@@ -1632,23 +1790,23 @@ namespace x86Tester::Generator
                 // PMULHW self-squares each signed word and keeps the high 16 bits; a square is
                 // <= 2^30, so its high word is <= 2^14 and bit 15 of every word lane is 0.
                 if ((bitPos % 16) == 15
-                    && ((regDestAndSrcSame && instr.info.mnemonic == ZYDIS_MNEMONIC_PMULHW)
-                        || (instr.info.mnemonic == ZYDIS_MNEMONIC_VPMULHW && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                    && ((regDestAndSrcSame && instr.mnemonic == ZYDIS_MNEMONIC_PMULHW)
+                        || (instr.mnemonic == ZYDIS_MNEMONIC_VPMULHW && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER
                             && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value == ops[2].reg.value)))
                     testOne = false;
 
                 // MULX multiplies the explicit source by the implicit (R|E)DX; when the source
                 // is that same DX register the low result is a perfect square, so bit 1 is 0.
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_MULX && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
-                    && ZydisRegisterGetLargestEnclosing(instr.info.machine_mode, ops[2].reg.value) == ZYDIS_REGISTER_RDX
+                if (instr.mnemonic == ZYDIS_MNEMONIC_MULX && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER
+                    && ZydisRegisterGetLargestEnclosing(instr.machine_mode, ops[2].reg.value) == ZYDIS_REGISTER_RDX
                     && regModified == ops[1].reg.value && bitPos == 1)
                     testOne = false;
 
                 // 1-operand IMUL of the accumulator by itself is a non-negative square below
                 // 2^(2N-2), so the top bit of the full 2N-bit product is always 0.
-                if (instr.info.mnemonic == ZYDIS_MNEMONIC_IMUL && regDestAndSrcSame)
+                if (instr.mnemonic == ZYDIS_MNEMONIC_IMUL && regDestAndSrcSame)
                 {
-                    if (instr.info.operand_width == 8 && regModified == ZYDIS_REGISTER_AX && bitPos == 15)
+                    if (instr.operand_width == 8 && regModified == ZYDIS_REGISTER_AX && bitPos == 15)
                         testOne = false;
                     else if (regModified == ZYDIS_REGISTER_DX && bitPos == 15)
                         testOne = false;
@@ -1658,10 +1816,37 @@ namespace x86Tester::Generator
                         testOne = false;
                 }
 
+                if (bitPos >= 16
+                    && (regModified == ZYDIS_REGISTER_MXCSR
+                        || (target.memIndex >= 0
+                            && (instr.mnemonic == ZYDIS_MNEMONIC_STMXCSR
+                                || instr.mnemonic == ZYDIS_MNEMONIC_VSTMXCSR))))
+                    testOne = false;
+
+                if (target.memIndex >= 0)
+                {
+                    bool fpuKnownZero = false;
+                    bool fpuKnownOne = false;
+                    fpuStoreKnownBit(instr, bitPos, fpuKnownZero, fpuKnownOne);
+                    if (fpuKnownZero)
+                        testOne = false;
+                    if (fpuKnownOne)
+                        testZero = false;
+                }
+
+                if (instr.mnemonic == ZYDIS_MNEMONIC_XBEGIN
+                    && ZydisRegisterGetLargestEnclosing(instr.machine_mode, regModified) == ZYDIS_REGISTER_RAX)
+                    testOne = false;
+
+                if (gatherMaskReg != ZYDIS_REGISTER_NONE && regModified == gatherMaskReg)
+                    testOne = false;
+                if (gatherDestReg != ZYDIS_REGISTER_NONE && regModified == gatherDestReg && bitPos >= gatherDestBits)
+                    testOne = false;
+
                 // Expect 0 if possible.
                 if (testZero)
                 {
-                    matrix.push_back({ ExceptionType::None, regModified, bitPos, 0 });
+                    matrix.push_back({ ExceptionType::None, regModified, bitPos, 0, 0, 0, target.memIndex });
                 }
 
                 if (bitPos == 0 && firstBitAlwaysZero)
@@ -1670,13 +1855,13 @@ namespace x86Tester::Generator
                 // Expect 1 if possible.
                 if (testOne)
                 {
-                    matrix.push_back({ ExceptionType::None, regModified, bitPos, 1 });
+                    matrix.push_back({ ExceptionType::None, regModified, bitPos, 1, 0, 0, target.memIndex });
                 }
             }
         }
 
         // IMUL by 0 or 1 always fits the destination, so CF and OF are cleared.
-        const bool mulCannotOverflow = instr.info.mnemonic == ZYDIS_MNEMONIC_IMUL && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
+        const bool mulCannotOverflow = instr.mnemonic == ZYDIS_MNEMONIC_IMUL && ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
             && (ops[2].imm.value.u == 0 || ops[2].imm.value.u == 1);
 
         // Generate test matrix for flags
@@ -1766,7 +1951,7 @@ namespace x86Tester::Generator
             const auto addState = [&](std::uint32_t v) {
                 matrix.push_back({ ExceptionType::None, ZYDIS_REGISTER_X87STATUS, 0, 0, ccMask, v });
             };
-            switch (instr.info.mnemonic)
+            switch (instr.mnemonic)
             {
                 case ZYDIS_MNEMONIC_FCOM:
                 case ZYDIS_MNEMONIC_FCOMP:
@@ -1777,8 +1962,11 @@ namespace x86Tester::Generator
                 case ZYDIS_MNEMONIC_FTST:
                 case ZYDIS_MNEMONIC_FICOM:
                 case ZYDIS_MNEMONIC_FICOMP:
-                    addState(0);
-                    addState(C0);
+                    if (!regDestAndSrcSame)
+                    {
+                        addState(0);
+                        addState(C0);
+                    }
                     addState(C3);
                     addState(C0 | C2 | C3);
                     break;
@@ -1789,6 +1977,30 @@ namespace x86Tester::Generator
                     addState(C3);
                     addState(C3 | C2);
                     break;
+            }
+        }
+
+        if (isNearBranch(instr) && instr.mnemonic != ZYDIS_MNEMONIC_XEND)
+        {
+            const std::uint64_t fallthrough = Execution::kCodeAddress + instr.length;
+            const auto addRip = [&](std::uint64_t value) {
+                matrix.push_back(
+                    { ExceptionType::None, ZYDIS_REGISTER_RIP, 0, 0, 0xFFFFFFFFu, static_cast<std::uint32_t>(value) });
+            };
+            if (instr.mnemonic == ZYDIS_MNEMONIC_XABORT)
+            {
+                addRip(fallthrough);
+            }
+            else if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative)
+            {
+                addRip(fallthrough + static_cast<std::uint64_t>(ops[0].imm.value.s));
+                if (instr.meta.category == ZYDIS_CATEGORY_COND_BR && instr.mnemonic != ZYDIS_MNEMONIC_XBEGIN)
+                    addRip(fallthrough);
+            }
+            else
+            {
+                for (const auto target : kBranchTargets)
+                    addRip(target);
             }
         }
 

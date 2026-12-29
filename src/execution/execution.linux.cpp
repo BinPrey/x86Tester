@@ -28,6 +28,7 @@ namespace x86Tester::Execution
     static constexpr std::size_t kPageSize = 4096;
     static constexpr std::uint64_t kStackWindowOffset = 128;
     static constexpr std::size_t kStackWindowSize = 2048;
+    static constexpr std::size_t kBelowCodeSize = 0x10000;
 
     struct Context
     {
@@ -59,7 +60,7 @@ namespace x86Tester::Execution
             "andq $-2097153, (%%rsp)\n\t"
             "popfq\n\t"
             "movq $9, %%rax\n\t"
-            "movq $0x4000000, %%rdi\n\t"
+            "movq %2, %%rdi\n\t"
             "movq %1, %%rsi\n\t"
             "movq $7, %%rdx\n\t"
             "movq $0x32, %%r10\n\t"
@@ -67,8 +68,8 @@ namespace x86Tester::Execution
             "xorq %%r9, %%r9\n\t"
             "syscall\n\t"
             "int3\n\t"
-            : "=a"(page)
-            : "r"(static_cast<long>(kPageSize))
+            : "=&a"(page)
+            : "r"(static_cast<long>(kBelowCodeSize + kPageSize)), "r"(static_cast<long>(0x4000000 - kBelowCodeSize))
             : "rdi", "rsi", "rdx", "r10", "r8", "r9", "rcx", "r11", "memory");
 
         for (;;)
@@ -98,7 +99,7 @@ namespace x86Tester::Execution
         if (page <= 0)
             return false;
 
-        ctx->codeBase = static_cast<std::uintptr_t>(page);
+        ctx->codeBase = static_cast<std::uintptr_t>(page) + kBelowCodeSize;
         return true;
     }
 
@@ -545,6 +546,14 @@ namespace x86Tester::Execution
                 ptrace(PTRACE_GETSIGINFO, ctx->pid, 0, &info);
                 ctx->status = info.si_code == FPE_INTOVF ? ExecutionStatus::ExceptionIntOverflow
                                                          : ExecutionStatus::ExceptionIntDivideError;
+                break;
+            }
+            case SIGSEGV:
+            {
+                siginfo_t info{};
+                ptrace(PTRACE_GETSIGINFO, ctx->pid, 0, &info);
+                ctx->status = info.si_code == SI_KERNEL ? ExecutionStatus::ExceptionGeneralProtection
+                                                        : ExecutionStatus::Idle;
                 break;
             }
             default:

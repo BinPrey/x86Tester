@@ -90,9 +90,13 @@ namespace x86Tester::Generator
 
     std::vector<ZydisMnemonic> buildMnemonicIndex(ZydisMachineMode mode, const Filter& filter);
 
-    sfl::static_vector<ZydisRegister, 7> getWrittenRegisters(const ZydisDisassembledInstruction& dis);
+    inline constexpr std::size_t kMaxInstrRegs = 40;
 
-    sfl::static_vector<ZydisRegister, 7> getReadRegisters(const ZydisDisassembledInstruction& dis);
+    sfl::static_vector<ZydisRegister, kMaxInstrRegs> getWrittenRegisters(
+        const ZydisDecodedInstruction& dis, std::span<const ZydisDecodedOperand> operands);
+
+    sfl::static_vector<ZydisRegister, kMaxInstrRegs> getReadRegisters(
+        const ZydisDecodedInstruction& dis, std::span<const ZydisDecodedOperand> operands);
 
     void setStopOnImpossible(bool enable);
     bool stopRequested();
@@ -104,6 +108,7 @@ namespace x86Tester::Generator
         // #DE
         DivideError,
         IntegerOverflow,
+        GeneralProtection,
     };
 
     using RegTestData = std::vector<std::uint8_t>;
@@ -147,5 +152,10 @@ namespace x86Tester::Generator
 
     std::vector<InstrTestGroup> generateGroupedTestData(
         ZydisMachineMode mode, const InstructionEntries& instrs, ProgressReportFn reporter);
+
+    std::vector<std::vector<std::uint32_t>> groupInstructions(ZydisMachineMode mode, const InstructionEntries& instrs);
+
+    std::vector<InstrTestGroup> generateGroupTestData(
+        ZydisMachineMode mode, const InstructionEntries& instrs, std::span<const std::uint32_t> group);
 
 } // namespace x86Tester::Generator

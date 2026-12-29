@@ -463,6 +463,68 @@ namespace x86Tester::Generator
 
         static const auto kX87ControlWords = generateX87ControlWords();
 
+        static std::vector<std::vector<std::uint8_t>> generateX87ControlWordsAll()
+        {
+            std::vector<std::uint16_t> values = { 0x0000, 0xFFFF, 0x037F, 0x027F, 0x007F, 0x0C7F, 0x1F3F, 0x0040 };
+            for (std::uint16_t bit = 0; bit < 16; ++bit)
+            {
+                values.push_back(static_cast<std::uint16_t>(1u << bit));
+                values.push_back(static_cast<std::uint16_t>(0xFFFFu & ~(1u << bit)));
+                values.push_back(static_cast<std::uint16_t>(0x037Fu ^ (1u << bit)));
+            }
+            std::sort(values.begin(), values.end());
+            values.erase(std::unique(values.begin(), values.end()), values.end());
+
+            std::vector<std::vector<std::uint8_t>> res;
+            for (const auto v : values)
+            {
+                std::vector<std::uint8_t> b(2);
+                std::memcpy(b.data(), &v, 2);
+                res.push_back(std::move(b));
+            }
+            return res;
+        }
+
+        static const auto kX87ControlWordsAll = generateX87ControlWordsAll();
+
+        static std::vector<std::vector<std::uint8_t>> generateMxcsrValues()
+        {
+            std::vector<std::uint32_t> values = { 0x0000, 0xFFFF, 0x1F80, 0x3F80, 0x5F80, 0x7F80, 0x9FC0, 0xFFC0, 0x003F };
+            for (std::uint32_t bit = 0; bit < 16; ++bit)
+            {
+                values.push_back(1u << bit);
+                values.push_back(0xFFFFu & ~(1u << bit));
+                values.push_back(0x1F80u ^ (1u << bit));
+            }
+            std::sort(values.begin(), values.end());
+            values.erase(std::unique(values.begin(), values.end()), values.end());
+
+            std::vector<std::vector<std::uint8_t>> res;
+            for (const auto v : values)
+            {
+                std::vector<std::uint8_t> b(4);
+                std::memcpy(b.data(), &v, 4);
+                res.push_back(std::move(b));
+            }
+            return res;
+        }
+
+        static const auto kMxcsrValues = generateMxcsrValues();
+
+        static std::vector<std::vector<std::uint8_t>> generateMxcsrLoadValues()
+        {
+            auto res = generateMxcsrValues();
+            for (const std::uint32_t v : { 0x00011F80u, 0x00021F80u, 0x80001F80u, 0x00010000u, 0xFFFF1F80u, 0xFFFFFFFFu })
+            {
+                std::vector<std::uint8_t> b(4);
+                std::memcpy(b.data(), &v, 4);
+                res.push_back(std::move(b));
+            }
+            return res;
+        }
+
+        static const auto kMxcsrLoadValues = generateMxcsrLoadValues();
+
     } // namespace Detail
 
     struct CpuidSweep

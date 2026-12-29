@@ -4,20 +4,23 @@
 #include <Zydis/Disassembler.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
 #include <set>
+#include <sfl/segmented_vector.hpp>
 #include <sfl/small_flat_map.hpp>
 #include <sfl/small_flat_set.hpp>
 #include <sfl/small_vector.hpp>
@@ -33,6 +36,9 @@
 
 using namespace x86Tester;
 using namespace x86Tester::Generator;
+
+using RegSet = sfl::small_flat_set<ZydisRegister, 16>;
+using AddrSet = sfl::small_flat_set<std::uint64_t, 4>;
 
 static ZydisDisassembledInstruction disassembleInstruction(
     ZydisMachineMode mode, const std::span<const std::uint8_t> instrData, std::uint64_t address)
@@ -79,6 +85,8 @@ static bool serializeTestEntries(
                 return "INT_DIVIDE_ERROR";
             case ExceptionType::IntegerOverflow:
                 return "INT_OVERFLOW";
+            case ExceptionType::GeneralProtection:
+                return "GENERAL_PROTECTION";
         }
         return "<ERROR>";
     };
@@ -101,7 +109,7 @@ static bool serializeTestEntries(
         return intern(Utils::hexEncode(flagsHex));
     };
 
-    const auto buildSchema = [](const std::set<ZydisRegister>& regs, bool hasFlags) {
+    const auto buildSchema = [](const RegSet& regs, bool hasFlags) {
         std::string s;
         for (const auto reg : regs)
         {
@@ -124,10 +132,10 @@ static bool serializeTestEntries(
     {
         const auto instr = disassembleInstruction(mode, group.instrData, group.address);
 
-        std::set<ZydisRegister> inRegs;
-        std::set<ZydisRegister> outRegs;
-        std::set<std::uint64_t> inMem;
-        std::set<std::uint64_t> outMem;
+        RegSet inRegs;
+        RegSet outRegs;
+        AddrSet inMem;
+        AddrSet outMem;
         bool inHasFlags = false;
         bool outHasFlags = false;
         for (const auto& entry : group.entries)
@@ -149,7 +157,7 @@ static bool serializeTestEntries(
             std::memcpy(bytes.data(), &addr, 8);
             return intern(Utils::hexEncode(bytes));
         };
-        const auto memSchema = [&](const std::set<std::uint64_t>& addrs) {
+        const auto memSchema = [&](const AddrSet& addrs) {
             std::string s;
             for (const auto addr : addrs)
             {
@@ -250,41 +258,18 @@ static bool serializeTestEntries(
     return true;
 }
 
-static std::optional<std::size_t> generateInstrTests(
-    ZydisMachineMode mode, ZydisMnemonic mnemonic, const std::filesystem::path& outputPath, bool force, std::size_t index,
-    std::size_t total)
+static std::mutex g_serializeMtx;
+
+static std::size_t finalizeInstrTests(
+    ZydisMachineMode mode, ZydisMnemonic mnemonic, std::vector<std::vector<InstrTestGroup>>& results,
+    const std::filesystem::path& outputPath)
 {
-    const std::string mnemonicStr = ZydisMnemonicGetString(mnemonic);
-    const auto instrs = [&] {
-        Logging::ProgressReport _("Building instruction combinations...");
-
-        auto result = Generator::buildInstructions(
-            mode, mnemonic, true, [](auto curVal, auto maxVal) { Logging::updateProgress(curVal, maxVal); });
-
-        if (result.entryOffsets.empty())
-            Logging::println("No instructions generated, unsupported by host or memory access.");
-        else
-            Logging::println("Total instructions: {}", result.entryOffsets.size());
-
-        return result;
-    }();
-
-    const auto numInstrs = instrs.entryOffsets.size();
-    if (numInstrs == 0)
-    {
-        return std::nullopt;
-    }
-
     std::vector<InstrTestGroup> testGroups;
     std::size_t totalIterations = 0;
 
+    for (auto& groupResults : results)
     {
-        Logging::ProgressReport _("Generating tests...");
-
-        auto allGroups = Generator::generateGroupedTestData(
-            mode, instrs, [](auto curVal, auto maxVal) { Logging::updateProgress(curVal, maxVal); });
-
-        for (auto& testCase : allGroups)
+        for (auto& testCase : groupResults)
         {
             if (!testCase.entries.empty() && !testCase.illegalInstruction)
             {
@@ -334,16 +319,32 @@ static std::optional<std::size_t> generateInstrTests(
             totalTestEntries += testGroup.entries.size();
         }
     }
-    Logging::println("Total test cases: {}, total iterations {}", totalTestEntries, totalIterations);
+    Logging::println(
+        "{}: {} test cases, total iterations {}", ZydisMnemonicGetString(mnemonic), totalTestEntries, totalIterations);
 
     // Save to file.
-    for (const auto& [groupMnemonic, testGroups] : testGroupsMap)
     {
-        serializeTestEntries(mode, groupMnemonic, { testGroups }, outputPath);
+        std::lock_guard<std::mutex> lock(g_serializeMtx);
+        for (const auto& [groupMnemonic, testGroups] : testGroupsMap)
+        {
+            serializeTestEntries(mode, groupMnemonic, { testGroups }, outputPath);
+        }
     }
 
     return totalTestEntries;
 }
+
+struct MnemonicJob
+{
+    ZydisMnemonic mnemonic{};
+    InstructionEntries instrs;
+    std::vector<std::vector<std::uint32_t>> groups;
+    std::vector<std::vector<InstrTestGroup>> results;
+    std::atomic<std::size_t> remaining{ 0 };
+    std::size_t instrCount = 0;
+    bool started = false;
+    bool admitted = false;
+};
 
 static std::vector<ZydisMnemonic> generateTests(
     const std::vector<ZydisMnemonic>& finalList, const ZydisMachineMode mode, const std::filesystem::path& outputPath,
@@ -355,44 +356,110 @@ static std::vector<ZydisMnemonic> generateTests(
     std::size_t totalTests = 0;
     std::size_t skipped = 0;
 
-    Logging::ProgressReport _generating("Generating tests...");
-    for (std::size_t i = 0; i < finalList.size(); ++i)
+    std::vector<std::unique_ptr<MnemonicJob>> jobs;
     {
-        const auto mnemonic = finalList[i];
-        const auto* mnemonicStr = ZydisMnemonicGetString(mnemonic);
-
-        Logging::setTitleStatus(fmt::format("{}/{} | {}", i + 1, finalList.size(), mnemonicStr));
-        Logging::updateProgress(i + 1, finalList.size());
-
-        const auto filePath = getPathForMnemonic(mnemonic, outputPath);
-        if (!force && std::filesystem::exists(filePath))
+        Logging::ProgressReport _building("Building instruction combinations...");
+        for (std::size_t i = 0; i < finalList.size(); ++i)
         {
-            Logging::println("Skipping {}, already exists", mnemonicStr);
-            ++skipped;
-            continue;
-        }
+            const auto mnemonic = finalList[i];
+            const auto* mnemonicStr = ZydisMnemonicGetString(mnemonic);
 
-        {
-            Logging::ProgressReport _("Generating test data for {}...", mnemonicStr);
+            Logging::updateProgress(i + 1, finalList.size());
 
-            const auto tests = generateInstrTests(mode, finalList[i], outputPath, force, i, finalList.size());
-            if (tests.has_value())
+            const auto filePath = getPathForMnemonic(mnemonic, outputPath);
+            if (!force && std::filesystem::exists(filePath))
             {
-                generated.push_back(finalList[i]);
-                totalTests += *tests;
-            }
-            else
-            {
+                Logging::println("Skipping {}, already exists", mnemonicStr);
                 ++skipped;
+                continue;
             }
-        }
 
-        if (Generator::stopRequested())
-        {
-            Logging::println("Stopped at first impossible target:\n{}", Generator::takeImpossibleReport());
-            break;
+            auto job = std::make_unique<MnemonicJob>();
+            job->mnemonic = mnemonic;
+            job->instrs = Generator::buildInstructions(mode, mnemonic, true);
+            if (job->instrs.entryOffsets.empty())
+            {
+                Logging::println("{}: no instructions generated, unsupported by host or memory access.", mnemonicStr);
+                ++skipped;
+                continue;
+            }
+
+            job->groups = Generator::groupInstructions(mode, job->instrs);
+            job->instrCount = job->instrs.entryOffsets.size();
+            job->results.resize(job->groups.size());
+            job->remaining.store(job->groups.size());
+            jobs.push_back(std::move(job));
         }
     }
+
+    std::vector<std::pair<std::size_t, std::size_t>> work;
+    for (std::size_t j = 0; j < jobs.size(); ++j)
+    {
+        for (std::size_t g = 0; g < jobs[j]->groups.size(); ++g)
+            work.emplace_back(j, g);
+    }
+
+    constexpr std::size_t kMaxInFlightInstrs = 500'000;
+
+    std::mutex resultMtx;
+    std::mutex admitMtx;
+    std::condition_variable admitCv;
+    std::size_t inFlightInstrs = 0;
+    std::atomic<std::size_t> progress{ 0 };
+    {
+        Logging::ProgressReport _generating("Generating tests...");
+        parallelForEach(work, [&](const std::pair<std::size_t, std::size_t>& item) {
+            auto& job = *jobs[item.first];
+
+            {
+                std::unique_lock<std::mutex> lock(admitMtx);
+                if (!job.started)
+                {
+                    job.started = true;
+                    admitCv.wait(
+                        lock, [&] { return inFlightInstrs == 0 || inFlightInstrs + job.instrCount <= kMaxInFlightInstrs; });
+                    inFlightInstrs += job.instrCount;
+                    job.admitted = true;
+                    admitCv.notify_all();
+                }
+                else
+                {
+                    admitCv.wait(lock, [&] { return job.admitted; });
+                }
+            }
+
+            job.results[item.second] = Generator::generateGroupTestData(mode, job.instrs, job.groups[item.second]);
+
+            if (job.remaining.fetch_sub(1) == 1)
+            {
+                const auto tests = finalizeInstrTests(mode, job.mnemonic, job.results, outputPath);
+                job.results.clear();
+                job.results.shrink_to_fit();
+                job.groups.clear();
+                job.groups.shrink_to_fit();
+                job.instrs = {};
+
+                {
+                    std::lock_guard<std::mutex> lock(admitMtx);
+                    inFlightInstrs -= job.instrCount;
+                }
+                admitCv.notify_all();
+
+                std::lock_guard<std::mutex> lock(resultMtx);
+                generated.push_back(job.mnemonic);
+                totalTests += tests;
+                Logging::setTitleStatus(
+                    fmt::format("{}/{} | {}", generated.size(), jobs.size(), ZydisMnemonicGetString(job.mnemonic)));
+            }
+
+            Logging::updateProgress(progress.fetch_add(1) + 1, work.size());
+        });
+    }
+
+    std::sort(generated.begin(), generated.end());
+
+    if (Generator::stopRequested())
+        Logging::println("Stopped at first impossible target:\n{}", Generator::takeImpossibleReport());
 
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
     Logging::println(
@@ -402,9 +469,10 @@ static std::vector<ZydisMnemonic> generateTests(
     return generated;
 }
 
+using InstrStore = sfl::segmented_vector<sfl::small_vector<std::uint8_t, 16>, 1024>;
+
 static bool deserializeTestEntries(
-    const std::filesystem::path& inputFile, std::vector<InstrTestGroup>& groups,
-    std::deque<std::vector<std::uint8_t>>& instrStore)
+    const std::filesystem::path& inputFile, std::vector<InstrTestGroup>& groups, InstrStore& instrStore)
 {
     std::ifstream file(inputFile);
     if (!file)
@@ -418,21 +486,9 @@ static bool deserializeTestEntries(
         lines.push_back(std::move(line));
     }
 
-    const auto split = [](std::string_view s, char delim) {
-        std::vector<std::string_view> out;
-        std::size_t start = 0;
-        while (true)
-        {
-            const auto pos = s.find(delim, start);
-            if (pos == std::string_view::npos)
-            {
-                out.push_back(s.substr(start));
-                break;
-            }
-            out.push_back(s.substr(start, pos - start));
-            start = pos + 1;
-        }
-        return out;
+    const auto getLine = [&](size_t lineNo) -> std::string_view {
+        //
+        return lines[lineNo];
     };
 
     const auto parseException = [](std::string_view name) -> std::optional<ExceptionType> {
@@ -442,56 +498,63 @@ static bool deserializeTestEntries(
             return ExceptionType::DivideError;
         if (name == "INT_OVERFLOW")
             return ExceptionType::IntegerOverflow;
+        if (name == "GENERAL_PROTECTION")
+            return ExceptionType::GeneralProtection;
         return std::nullopt;
     };
 
     std::size_t cursor = 0;
-    if (cursor < lines.size() && lines[cursor].rfind("cpu:", 0) == 0)
+    if (cursor < lines.size() && getLine(cursor).rfind("cpu:", 0) == 0)
         cursor += 2;
 
-    if (cursor >= lines.size() || lines[cursor].rfind("data:", 0) != 0)
+    if (cursor >= lines.size() || getLine(cursor).rfind("data:", 0) != 0)
         return false;
 
-    const std::size_t poolCount = std::strtoull(lines[cursor].c_str() + 5, nullptr, 10);
+    const std::size_t poolCount = Utils::parseIntDec(getLine(cursor).substr(5));
     ++cursor;
 
-    std::vector<std::vector<std::uint8_t>> pool;
-    pool.reserve(poolCount);
+    std::vector<std::uint8_t> poolBytes;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> poolSpans;
+    poolSpans.reserve(poolCount);
     for (std::size_t i = 0; i < poolCount; ++i)
     {
-        if (cursor >= lines.size() || lines[cursor].empty() || lines[cursor][0] != '#')
+        if (cursor >= lines.size() || getLine(cursor).empty() || getLine(cursor)[0] != '#')
             return false;
-        pool.push_back(Utils::hexDecode(std::string_view(lines[cursor]).substr(1)));
+        const auto offset = static_cast<std::uint32_t>(poolBytes.size());
+        Utils::hexDecode(getLine(cursor).substr(1), poolBytes);
+        poolSpans.emplace_back(offset, static_cast<std::uint32_t>(poolBytes.size() - offset));
         ++cursor;
     }
 
-    const auto poolFlags = [&](std::size_t idx) -> std::uint32_t {
-        std::uint32_t flags = 0;
-        if (idx < pool.size())
-            std::memcpy(&flags, pool[idx].data(), std::min<std::size_t>(pool[idx].size(), 4));
-        return flags;
+    const auto poolEntry = [&](std::size_t idx) {
+        const auto [offset, length] = poolSpans[idx];
+        return std::span<const std::uint8_t>(poolBytes.data() + offset, length);
+    };
+
+    const auto poolU64 = [&](std::size_t idx) -> std::uint64_t {
+        std::uint64_t value = 0;
+        const auto data = poolEntry(idx);
+        std::memcpy(&value, data.data(), std::min(data.size(), sizeof(value)));
+        return value;
     };
 
     const auto parseSchema = [&](std::string_view field) {
         const auto eq = field.find('=');
         const auto body = eq == std::string_view::npos ? field : field.substr(eq + 1);
-        std::vector<std::string_view> tokens;
-        if (!body.empty())
-            tokens = split(body, ',');
-        return tokens;
+        return Utils::split<32>(body, ',');
     };
 
     while (cursor < lines.size())
     {
-        if (lines[cursor].empty())
+        if (getLine(cursor).empty())
         {
             ++cursor;
             continue;
         }
-        if (lines[cursor].rfind("instr:", 0) != 0)
+        if (getLine(cursor).rfind("instr:", 0) != 0)
             return false;
 
-        const auto header = split(lines[cursor], ';');
+        const auto header = Utils::split<8>(getLine(cursor), ';');
         ++cursor;
         if (header.size() < 6)
             return false;
@@ -499,55 +562,50 @@ static bool deserializeTestEntries(
         InstrTestGroup group{};
 
         const auto addrField = header[0];
-        group.address = std::strtoull(std::string(addrField.substr(addrField.find("0x") + 2)).c_str(), nullptr, 16);
+        group.address = Utils::parseIntHex(addrField.substr(addrField.find("0x") + 2));
 
-        instrStore.push_back(Utils::hexDecode(header[1].substr(1)));
-        group.instrData = std::span<const std::uint8_t>(instrStore.back());
+        const auto instrBytes = Utils::hexDecode(header[1].substr(1));
+        const auto& stored = instrStore.emplace_back(instrBytes.begin(), instrBytes.end());
+        group.instrData = std::span<const std::uint8_t>(stored.data(), stored.size());
 
-        const std::size_t count = std::strtoull(std::string(header[3]).c_str(), nullptr, 10);
+        const std::size_t count = Utils::parseIntDec(header[3]);
         const auto inSchema = parseSchema(header[4]);
         const auto outSchema = parseSchema(header[5]);
 
-        const auto poolAddr = [&](std::size_t idx) -> std::uint64_t {
-            std::uint64_t addr = 0;
-            if (idx < pool.size())
-                std::memcpy(&addr, pool[idx].data(), std::min<std::size_t>(pool[idx].size(), 8));
-            return addr;
-        };
-
-        const auto applySide = [&](std::string_view idxList, const std::vector<std::string_view>& schema,
-                                   sfl::small_flat_map<ZydisRegister, RegTestData, 2>& regs,
-                                   std::optional<std::uint32_t>& flagsOut,
-                                   sfl::small_flat_map<std::uint64_t, RegTestData, 1>& mem) -> bool {
-            std::vector<std::string_view> idxTokens;
+        const auto applySide =
+            [&](std::string_view idxList, const auto& schema, sfl::small_flat_map<ZydisRegister, RegTestData, 2>& regs,
+                std::optional<std::uint32_t>& flagsOut, sfl::small_flat_map<std::uint64_t, RegTestData, 1>& mem) -> bool {
+            sfl::small_vector<std::string_view, 16> idxTokens;
             if (!idxList.empty())
-                idxTokens = split(idxList, ',');
+                idxTokens = Utils::split<16>(idxList, ',');
             if (idxTokens.size() != schema.size())
                 return false;
             for (std::size_t i = 0; i < schema.size(); ++i)
             {
-                const std::size_t idx = std::strtoull(std::string(idxTokens[i]).c_str(), nullptr, 10);
-                if (idx >= pool.size())
+                const std::size_t idx = Utils::parseIntDec(idxTokens[i]);
+                if (idx >= poolSpans.size())
                     return false;
-                if (schema[i] == "flags")
+                const std::string_view name = schema[i];
+                if (name == "flags")
                 {
-                    flagsOut = poolFlags(idx);
+                    flagsOut = static_cast<std::uint32_t>(poolU64(idx));
+                    continue;
                 }
-                else if (!schema[i].empty() && schema[i].front() == '[')
+
+                const auto data = poolEntry(idx);
+                if (!name.empty() && name.front() == '[')
                 {
-                    const auto inner = schema[i].substr(1, schema[i].size() - 2);
-                    const std::size_t addrIdx = std::strtoull(std::string(inner).c_str(), nullptr, 10);
-                    if (addrIdx >= pool.size())
+                    const std::size_t addrIdx = Utils::parseIntDec(name.substr(1, name.size() - 2));
+                    if (addrIdx >= poolSpans.size())
                         return false;
-                    mem[poolAddr(addrIdx)] = RegTestData{ pool[idx].begin(), pool[idx].end() };
+                    mem[poolU64(addrIdx)] = RegTestData{ data.begin(), data.end() };
+                    continue;
                 }
-                else
-                {
-                    const auto reg = Utils::resolveRegister(schema[i]);
-                    if (!reg)
-                        return false;
-                    regs[*reg] = RegTestData{ pool[idx].begin(), pool[idx].end() };
-                }
+
+                const auto reg = Utils::resolveRegister(name);
+                if (!reg)
+                    return false;
+                regs[*reg] = RegTestData{ data.begin(), data.end() };
             }
             return true;
         };
@@ -557,7 +615,7 @@ static bool deserializeTestEntries(
         {
             if (cursor >= lines.size())
                 return false;
-            const auto sides = split(lines[cursor], '|');
+            const auto sides = Utils::split<16>(getLine(cursor), '|');
             ++cursor;
             if (sides.size() != 2)
                 return false;
@@ -613,13 +671,13 @@ static GroupReport validateTestEntries(
     }
 
     {
-        const auto expectedOutVec = Generator::getWrittenRegisters(dis);
-        const auto expectedInVec = Generator::getReadRegisters(dis);
-        const std::set<ZydisRegister> expectedOut(expectedOutVec.begin(), expectedOutVec.end());
-        const std::set<ZydisRegister> expectedIn(expectedInVec.begin(), expectedInVec.end());
+        const auto expectedOutVec = Generator::getWrittenRegisters(dis.info, dis.operands);
+        const auto expectedInVec = Generator::getReadRegisters(dis.info, dis.operands);
+        const RegSet expectedOut(expectedOutVec.begin(), expectedOutVec.end());
+        const RegSet expectedIn(expectedInVec.begin(), expectedInVec.end());
 
-        std::set<ZydisRegister> recordedOut;
-        std::set<ZydisRegister> recordedIn;
+        RegSet recordedOut;
+        RegSet recordedIn;
         bool anyResultEntry = false;
         for (const auto& entry : group.entries)
         {
@@ -632,7 +690,7 @@ static GroupReport validateTestEntries(
                 recordedOut.insert(reg);
         }
 
-        const auto regSetStr = [](const std::set<ZydisRegister>& regs) {
+        const auto regSetStr = [](const RegSet& regs) {
             std::string s;
             for (const auto reg : regs)
             {
@@ -671,6 +729,7 @@ static GroupReport validateTestEntries(
     {
         const auto& entry = group.entries[i];
 
+        ctx.restoreFpControlDefaults();
         for (const auto& [reg, bytes] : entry.inputRegs)
             ctx.setRegBytes(reg, std::span<const std::uint8_t>{ bytes.data(), bytes.size() });
         ctx.setRegValue(ZYDIS_REGISTER_EFLAGS, entry.inputFlags.value_or(0));
@@ -693,7 +752,9 @@ static GroupReport validateTestEntries(
             const bool match = (*entry.exceptionType == ExceptionType::DivideError
                                 && status == Execution::ExecutionStatus::ExceptionIntDivideError)
                 || (*entry.exceptionType == ExceptionType::IntegerOverflow
-                    && status == Execution::ExecutionStatus::ExceptionIntOverflow);
+                    && status == Execution::ExecutionStatus::ExceptionIntOverflow)
+                || (*entry.exceptionType == ExceptionType::GeneralProtection
+                    && status == Execution::ExecutionStatus::ExceptionGeneralProtection);
             if (!match)
                 reason = fmt::format("expected exception, status={}", static_cast<int>(status));
         }
@@ -774,94 +835,180 @@ static bool validateTests(
 
     Logging::ProgressReport _validating("Validating tests...");
 
-    for (size_t i = 0; i < finalList.size(); ++i)
+    struct ValidationJob
     {
-        Logging::updateProgress(i + 1, finalList.size());
-
-        const auto mnemonic = finalList[i];
-        Logging::setTitleStatus(fmt::format("{}/{} | {}", i + 1, finalList.size(), ZydisMnemonicGetString(mnemonic)));
-
-        const auto filePath = getPathForMnemonic(mnemonic, outputPath);
-        if (!std::filesystem::exists(filePath))
-        {
-            Logging::println("Missing test data for mnemonic: {}", ZydisMnemonicGetString(mnemonic));
-            ++filesMissing;
-            continue;
-        }
-
+        ZydisMnemonic mnemonic{};
+        std::filesystem::path filePath;
         std::vector<InstrTestGroup> groups;
-        std::deque<std::vector<std::uint8_t>> instrStore;
-        if (!deserializeTestEntries(filePath, groups, instrStore))
+        InstrStore instrStore;
+        std::size_t entryCount = 0;
+        std::size_t nextGroup = 0;
+        std::size_t slot = 0;
+        std::atomic<std::size_t> remaining{ 0 };
+        std::atomic<std::size_t> entries{ 0 };
+        std::atomic<std::size_t> failures{ 0 };
+        std::vector<GroupReport> details;
+    };
+
+    constexpr std::size_t kMaxLoadedEntries = 500'000;
+
+    std::mutex queueMtx;
+    std::condition_variable queueCv;
+    std::vector<ValidationJob*> queue;
+    std::vector<std::unique_ptr<ValidationJob>> jobs;
+    std::size_t loadedEntries = 0;
+    bool loadDone = false;
+    std::atomic<bool> abort = false;
+    std::mutex totalsMtx;
+    std::size_t filesLoaded = 0;
+
+    std::thread loader([&] {
+        for (std::size_t i = 0; i < finalList.size() && !abort.load(); ++i)
         {
-            Logging::error("Failed to deserialize test data for mnemonic: {}", ZydisMnemonicGetString(mnemonic));
-            markBad(filePath);
-            ++filesUnreadable;
-            continue;
-        }
-
-        std::size_t failures = 0;
-        std::size_t entries = 0;
-        std::atomic<bool> abort = false;
-
-        std::vector<GroupReport> groupDetails;
-
-        {
-            Logging::ProgressReport _("Validating test data for for {}", ZydisMnemonicGetString(mnemonic));
-            std::size_t n = 0;
-            parallelForEach(groups, [&](const auto& group) {
-                if (abort.load())
-                    return;
-
-                entries += group.entries.size();
-
-                const auto report = validateTestEntries(mode, group, 20, validateFull);
-                if (report.failed)
-                {
-                    abort = true;
-                    return;
-                }
-
-                failures += report.failureDetails.size();
-
-                if (!report.failureDetails.empty())
-                {
-                    std::lock_guard lock(failureReportMtx);
-                    groupDetails.push_back(std::move(report));
-                }
-
-                Logging::updateProgress(++n, groups.size());
-            });
-        }
-
-        if (abort)
-        {
-            Logging::error("Aborted validation due to execution failure");
-            markBad(filePath);
-            executionAborted = true;
-            break;
-        }
-
-        totalEntries += entries;
-        totalFailures += failures;
-
-        if (failures != 0)
-        {
-            for (const auto& detail : groupDetails)
+            const auto mnemonic = finalList[i];
+            const auto filePath = getPathForMnemonic(mnemonic, outputPath);
+            if (!std::filesystem::exists(filePath))
             {
-                Logging::error("  Failures for {}", detail.instructionText);
-                for (const auto& reason : detail.failureDetails)
-                {
-                    Logging::error("    {}", reason);
-                }
+                Logging::println("Missing test data for mnemonic: {}", ZydisMnemonicGetString(mnemonic));
+                std::lock_guard lock(totalsMtx);
+                ++filesMissing;
+                continue;
             }
-            Logging::error("[FAIL] {}: {}/{} entries mismatched", ZydisMnemonicGetString(mnemonic), failures, entries);
-            markBad(filePath);
+
+            auto job = std::make_unique<ValidationJob>();
+            job->mnemonic = mnemonic;
+            job->filePath = filePath;
+            if (!deserializeTestEntries(filePath, job->groups, job->instrStore))
+            {
+                Logging::error("Failed to deserialize test data for mnemonic: {}", ZydisMnemonicGetString(mnemonic));
+                markBad(filePath);
+                std::lock_guard lock(totalsMtx);
+                ++filesUnreadable;
+                continue;
+            }
+
+            for (const auto& group : job->groups)
+                job->entryCount += group.entries.size();
+
+            if (job->groups.empty())
+            {
+                clearBad(filePath);
+                continue;
+            }
+
+            job->remaining.store(job->groups.size());
+
+            std::unique_lock lock(queueMtx);
+            queueCv.wait(lock, [&] {
+                return abort.load() || loadedEntries == 0 || loadedEntries + job->entryCount <= kMaxLoadedEntries;
+            });
+            if (abort.load())
+                break;
+            loadedEntries += job->entryCount;
+            job->slot = jobs.size();
+            queue.push_back(job.get());
+            jobs.push_back(std::move(job));
+            Logging::updateProgress(i + 1, finalList.size());
+            queueCv.notify_all();
         }
-        else
+
+        std::lock_guard lock(queueMtx);
+        loadDone = true;
+        queueCv.notify_all();
+    });
+
+    const auto finishJob = [&](ValidationJob& job) {
+        const auto entries = job.entries.load();
+        const auto failures = job.failures.load();
+
         {
-            clearBad(filePath);
+            std::lock_guard lock(totalsMtx);
+            totalEntries += entries;
+            totalFailures += failures;
+            Logging::setTitleStatus(
+                fmt::format("{}/{} | {}", ++filesLoaded, finalList.size(), ZydisMnemonicGetString(job.mnemonic)));
+
+            if (failures != 0)
+            {
+                for (const auto& detail : job.details)
+                {
+                    Logging::error("  Failures for {}", detail.instructionText);
+                    for (const auto& reason : detail.failureDetails)
+                    {
+                        Logging::error("    {}", reason);
+                    }
+                }
+                Logging::error("[FAIL] {}: {}/{} entries mismatched", ZydisMnemonicGetString(job.mnemonic), failures, entries);
+                markBad(job.filePath);
+            }
+            else
+            {
+                clearBad(job.filePath);
+            }
         }
+
+        std::unique_ptr<ValidationJob> finished;
+        {
+            std::lock_guard lock(queueMtx);
+            loadedEntries -= job.entryCount;
+            finished = std::move(jobs[job.slot]);
+        }
+        queueCv.notify_all();
+    };
+
+    std::vector<int> workerSlots(threadPool().size());
+    parallelForEach(workerSlots, [&](int) {
+        for (;;)
+        {
+            ValidationJob* jobPtr = nullptr;
+            std::size_t groupIndex = 0;
+            {
+                std::unique_lock lock(queueMtx);
+                queueCv.wait(lock, [&] { return abort.load() || !queue.empty() || loadDone; });
+                if (abort.load() || queue.empty())
+                    return;
+                jobPtr = queue.front();
+                groupIndex = jobPtr->nextGroup++;
+                if (jobPtr->nextGroup >= jobPtr->groups.size())
+                    queue.erase(queue.begin());
+            }
+
+            auto& job = *jobPtr;
+            const auto& group = job.groups[groupIndex];
+            job.entries += group.entries.size();
+
+            auto report = validateTestEntries(mode, group, 20, validateFull);
+            if (report.failed)
+            {
+                Logging::error("Aborted validation due to execution failure");
+                markBad(job.filePath);
+                {
+                    std::lock_guard lock(totalsMtx);
+                    executionAborted = true;
+                }
+                abort = true;
+                queueCv.notify_all();
+                return;
+            }
+
+            job.failures += report.failureDetails.size();
+
+            if (!report.failureDetails.empty())
+            {
+                std::lock_guard lock(failureReportMtx);
+                job.details.push_back(std::move(report));
+            }
+
+            if (job.remaining.fetch_sub(1) == 1)
+                finishJob(job);
+        }
+    });
+
+    {
+        std::lock_guard lock(queueMtx);
+        queueCv.notify_all();
     }
+    loader.join();
 
     if (totalFailures != 0 || filesUnreadable != 0)
     {
@@ -998,9 +1145,10 @@ namespace x86Tester
 
         if (!validationOk)
         {
-            Logging::warn("\nValidation detected issues. Please open a new issue on\n"
-                          "https://github.com/BinPrey/x86Tester\n"
-                          "with the x86Tester.log file attached.\n");
+            Logging::warn(
+                "\nValidation detected issues. Please open a new issue on\n"
+                "https://github.com/BinPrey/x86Tester\n"
+                "with the x86Tester.log file attached.\n");
         }
 
         Logging::stopTitleMonitor();

@@ -25,6 +25,8 @@ namespace x86Tester::Execution
 {
     static constexpr std::uintptr_t kStackWindowOffset = 128;
     static constexpr std::size_t kStackWindowSize = 2048;
+    static constexpr std::size_t kBelowCodeSize = 0x10000;
+    static constexpr std::size_t kCodePageSize = 0x1000;
 
     struct Context
     {
@@ -35,6 +37,9 @@ namespace x86Tester::Execution
         std::uintptr_t codeAddr{};
         std::size_t codeSize{};
         std::uintptr_t breakAddr{};
+        std::uintptr_t hitAddress{};
+        bool codePageReady{};
+        std::size_t lastCodeSize{};
         std::vector<std::uint8_t> contextStorage;
         CONTEXT* threadContext{};
         DWORD64 xstateMask{};
@@ -98,10 +103,12 @@ namespace x86Tester::Execution
         return value;
     }
 
-    static std::uint64_t computeMemoryAddress(Context* ctx, const ZydisDecodedOperand& op)
+    static std::uint64_t computeMemoryAddress(Context* ctx, const ZydisDecodedOperand& op, std::uint64_t nextIp)
     {
         std::uint64_t addr = static_cast<std::uint64_t>(op.mem.disp.value);
-        if (op.mem.base != ZYDIS_REGISTER_NONE && op.mem.base != ZYDIS_REGISTER_RIP && op.mem.base != ZYDIS_REGISTER_EIP)
+        if (op.mem.base == ZYDIS_REGISTER_RIP || op.mem.base == ZYDIS_REGISTER_EIP)
+            addr += nextIp;
+        else if (op.mem.base != ZYDIS_REGISTER_NONE)
             addr += readRegisterValue(ctx, op.mem.base, 64);
         if (op.mem.index != ZYDIS_REGISTER_NONE)
             addr += readRegisterValue(ctx, op.mem.index, 64) * op.mem.scale;
@@ -138,7 +145,7 @@ namespace x86Tester::Execution
         }
         else if (divisor.type == ZYDIS_OPERAND_TYPE_MEMORY)
         {
-            const auto addr = computeMemoryAddress(ctx, divisor);
+            const auto addr = computeMemoryAddress(ctx, divisor, faultAddress + instr.info.length);
             const std::size_t nbytes = divisor.size / 8;
             std::uint64_t mem = 0;
             SIZE_T r = 0;
@@ -162,6 +169,12 @@ namespace x86Tester::Execution
 
         if (record.ExceptionCode == EXCEPTION_BREAKPOINT)
         {
+            if (ctx->breakAddr != 0 && exceptionAddress >= ctx->codeBase && exceptionAddress < ctx->codeBase + kCodePageSize)
+            {
+                ctx->hitAddress = exceptionAddress;
+                ctx->status = ExecutionStatus::Success;
+                return DebugStatus::Exit;
+            }
             if (exceptionAddress == ctx->breakAddr)
             {
                 // fmt::print("Successfully executed instruction\n");
@@ -186,12 +199,19 @@ namespace x86Tester::Execution
         }
         else if (record.ExceptionCode == EXCEPTION_INT_OVERFLOW)
         {
-            ctx->status = ExecutionStatus::ExceptionIntOverflow;
+            ctx->status = classifyDivideError(ctx, exceptionAddress);
             return DebugStatus::Faulted;
         }
         else if (record.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
         {
             ctx->status = ExecutionStatus::IllegalInstruction;
+            return DebugStatus::Faulted;
+        }
+        else if (
+            record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2
+            && record.ExceptionInformation[1] == ~static_cast<ULONG_PTR>(0))
+        {
+            ctx->status = ExecutionStatus::ExceptionGeneralProtection;
             return DebugStatus::Faulted;
         }
 
@@ -319,57 +339,53 @@ namespace x86Tester::Execution
 
     static constexpr std::array<std::byte, 0x1000> kNulledPage{};
 
+    static constexpr std::array<std::byte, kCodePageSize> kTrapPage = [] {
+        std::array<std::byte, kCodePageSize> page{};
+        page.fill(std::byte{ 0xCC });
+        return page;
+    }();
+
     static bool setupCode(Context* ctx, std::span<const std::uint8_t> code)
     {
         SIZE_T written{};
 
-        auto* imageBase = reinterpret_cast<std::byte*>(GetModuleHandleW(nullptr));
-        auto* remoteCodeAddr = imageBase;
+        auto* remoteCodeAddr = reinterpret_cast<std::byte*>(GetModuleHandleW(nullptr));
 
-        DWORD oldProtect = 0;
-        const std::size_t protectSize = std::max<std::size_t>(code.size() + 2, kStackWindowOffset + kStackWindowSize);
-        if (!VirtualProtectEx(ctx->processInfo.hProcess, remoteCodeAddr, protectSize, PAGE_EXECUTE_READWRITE, &oldProtect))
+        if (!ctx->codePageReady)
+        {
+            DWORD oldProtect = 0;
+            if (!VirtualProtectEx(ctx->processInfo.hProcess, remoteCodeAddr, kCodePageSize, PAGE_EXECUTE_READWRITE, &oldProtect))
+            {
+                return false;
+            }
+            if (!WriteProcessMemory(ctx->processInfo.hProcess, remoteCodeAddr, kTrapPage.data(), sizeof(kTrapPage), &written))
+            {
+                return false;
+            }
+            ctx->codePageReady = true;
+            ctx->lastCodeSize = 0;
+        }
+
+        std::array<std::uint8_t, 64> buffer;
+        buffer.fill(0xCC);
+        const std::size_t newSize = code.size() + 2;
+        const std::size_t writeSize = std::max(newSize, ctx->lastCodeSize);
+        if (writeSize > buffer.size())
+        {
+            return false;
+        }
+        std::memcpy(buffer.data() + 1, code.data(), code.size());
+
+        if (!WriteProcessMemory(ctx->processInfo.hProcess, remoteCodeAddr, buffer.data(), writeSize, &written))
         {
             return false;
         }
 
-        // Clear the page to avoid any accidental execution of existing code.
-        if (!WriteProcessMemory(ctx->processInfo.hProcess, remoteCodeAddr, kNulledPage.data(), sizeof(kNulledPage), &written))
-        {
-            return false;
-        }
-
-        const uint8_t breakpoint[] = { 0xCC };
-
-        auto* cur = remoteCodeAddr;
-
-        // Write breakpoint before the code.
-        if (!WriteProcessMemory(ctx->processInfo.hProcess, cur, breakpoint, sizeof(breakpoint), &written))
-        {
-            return false;
-        }
-        cur += 1;
-
-        // Write code to test.
-        const auto codeAddr = reinterpret_cast<std::uintptr_t>(cur);
-        if (!WriteProcessMemory(ctx->processInfo.hProcess, cur, code.data(), code.size(), &written))
-        {
-            return false;
-        }
-        cur += code.size();
-
-        // Write breakpoint after the code.
-        const auto breakAddr = reinterpret_cast<std::uintptr_t>(cur);
-        if (!WriteProcessMemory(ctx->processInfo.hProcess, cur, breakpoint, sizeof(breakpoint), &written))
-        {
-            return false;
-        }
-        cur += 1;
-
+        ctx->lastCodeSize = newSize;
         ctx->codeBase = reinterpret_cast<std::uintptr_t>(remoteCodeAddr);
-        ctx->codeAddr = codeAddr;
-        ctx->breakAddr = breakAddr;
-        ctx->codeSize = cur - remoteCodeAddr;
+        ctx->codeAddr = ctx->codeBase + 1;
+        ctx->breakAddr = ctx->codeBase + 1 + code.size();
+        ctx->codeSize = newSize;
 
         return true;
     }
@@ -483,9 +499,28 @@ namespace x86Tester::Execution
             return CONTEXT_ALL;
 
         DWORD flags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (instr.info.meta.isa_ext == ZYDIS_ISA_EXT_X87)
+            flags = CONTEXT_ALL;
+        switch (instr.info.mnemonic)
+        {
+            case ZYDIS_MNEMONIC_FXSAVE:
+            case ZYDIS_MNEMONIC_FXSAVE64:
+            case ZYDIS_MNEMONIC_FXRSTOR:
+            case ZYDIS_MNEMONIC_FXRSTOR64:
+                flags = CONTEXT_ALL;
+                break;
+        }
         for (std::size_t i = 0; i < instr.info.operand_count; ++i)
         {
             const auto& op = instr.operands[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.index != ZYDIS_REGISTER_NONE)
+            {
+                const auto indexCls = ZydisRegisterGetClass(op.mem.index);
+                if (indexCls == ZYDIS_REGCLASS_YMM || indexCls == ZYDIS_REGCLASS_ZMM)
+                    return CONTEXT_ALL | CONTEXT_XSTATE;
+                if (indexCls == ZYDIS_REGCLASS_XMM)
+                    flags = CONTEXT_ALL;
+            }
             if (op.type != ZYDIS_OPERAND_TYPE_REGISTER)
                 continue;
 
@@ -533,6 +568,16 @@ namespace x86Tester::Execution
 
         if (!setupCode(ctx, code))
         {
+            delete ctx;
+            return nullptr;
+        }
+
+        if (VirtualAllocEx(
+                ctx->processInfo.hProcess, reinterpret_cast<void*>(ctx->codeBase - kBelowCodeSize), kBelowCodeSize,
+                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            == nullptr)
+        {
+            Logging::println("VirtualAllocEx below code failed: {:X}", GetLastError());
             delete ctx;
             return nullptr;
         }
@@ -689,7 +734,7 @@ namespace x86Tester::Execution
             case ZYDIS_REGISTER_X87TAG:
                 return getRegData(ctx->threadContext->FltSave.TagWord);
             case ZYDIS_REGISTER_MXCSR:
-                return getRegData(ctx->threadContext->FltSave.MxCsr);
+                return getRegData(ctx->threadContext->MxCsr);
         }
 
         assert(false);
@@ -818,6 +863,9 @@ namespace x86Tester::Execution
 
         std::copy(data.begin(), data.end(), regData.begin());
 
+        if (reg == ZYDIS_REGISTER_MXCSR)
+            ctx->threadContext->FltSave.MxCsr = ctx->threadContext->MxCsr;
+
         return true;
     }
 
@@ -833,6 +881,7 @@ namespace x86Tester::Execution
     bool execute(Context* ctx)
     {
         ctx->status = ExecutionStatus::Idle;
+        ctx->hitAddress = 0;
 
         ctx->threadContext->ContextFlags = ctx->contextFlags;
         if ((ctx->contextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE)
@@ -844,6 +893,11 @@ namespace x86Tester::Execution
         // Without this the default FPU state tags every register empty and stack ops fault.
         ctx->threadContext->FltSave.TagWord = 0xFF;
         ctx->threadContext->FltSave.StatusWord &= 0xC7FF;
+        ctx->threadContext->FltSave.ErrorOpcode = 0;
+        ctx->threadContext->FltSave.ErrorOffset = 0;
+        ctx->threadContext->FltSave.ErrorSelector = 0;
+        ctx->threadContext->FltSave.DataOffset = 0;
+        ctx->threadContext->FltSave.DataSelector = 0;
 
         if (SetThreadContext(ctx->hThread, ctx->threadContext) == FALSE)
         {
@@ -894,6 +948,9 @@ namespace x86Tester::Execution
         {
             return false;
         }
+
+        if (ctx->status == ExecutionStatus::Success)
+            ctx->threadContext->Rip = ctx->hitAddress;
 
         return true;
     }

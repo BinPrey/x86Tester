@@ -8,9 +8,12 @@
 #    include <immintrin.h>
 #endif
 #include <Zydis/Zydis.h>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
 #include <iostream>
 #include <optional>
+#include <sfl/small_vector.hpp>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -47,7 +50,7 @@ namespace x86Tester::Utils
         return out;
     }
 
-    static std::vector<std::uint8_t> hexDecode(std::string_view hex)
+    static void hexDecode(std::string_view hex, std::vector<std::uint8_t>& out)
     {
         const auto nibble = [](char c) -> int {
             if (c >= '0' && c <= '9')
@@ -59,8 +62,6 @@ namespace x86Tester::Utils
             return -1;
         };
 
-        std::vector<std::uint8_t> out;
-        out.reserve(hex.size() / 2);
         for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
         {
             const int hi = nibble(hex[i]);
@@ -69,7 +70,45 @@ namespace x86Tester::Utils
                 break;
             out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
         }
+    }
+
+    static std::vector<std::uint8_t> hexDecode(std::string_view hex)
+    {
+        std::vector<std::uint8_t> out;
+        out.reserve(hex.size() / 2);
+        hexDecode(hex, out);
         return out;
+    }
+
+    static std::uint64_t parseIntDec(std::string_view text)
+    {
+        std::uint64_t value = 0;
+        for (const char c : text)
+        {
+            if (c < '0' || c > '9')
+                break;
+            value = value * 10 + static_cast<std::uint64_t>(c - '0');
+        }
+        return value;
+    }
+
+    static std::uint64_t parseIntHex(std::string_view text)
+    {
+        std::uint64_t value = 0;
+        for (const char c : text)
+        {
+            std::uint64_t digit = 0;
+            if (c >= '0' && c <= '9')
+                digit = static_cast<std::uint64_t>(c - '0');
+            else if (c >= 'A' && c <= 'F')
+                digit = static_cast<std::uint64_t>(c - 'A' + 10);
+            else if (c >= 'a' && c <= 'f')
+                digit = static_cast<std::uint64_t>(c - 'a' + 10);
+            else
+                break;
+            value = (value << 4) | digit;
+        }
+        return value;
     }
 
     static bool iequals(std::string_view a, std::string_view b)
@@ -123,5 +162,27 @@ namespace x86Tester::Utils
         }
         return std::nullopt;
     }
+
+    template<size_t N> sfl::small_vector<std::string_view, N> split(std::string_view s, char delim)
+    {
+        if (s.empty())
+            return {};
+
+        sfl::small_vector<std::string_view, N> out;
+        std::size_t start = 0;
+        while (true)
+        {
+            const auto pos = s.find(delim, start);
+            if (pos == std::string_view::npos)
+            {
+                out.push_back(s.substr(start));
+                break;
+            }
+            out.push_back(s.substr(start, pos - start));
+            start = pos + 1;
+        }
+
+        return out;
+    };
 
 } // namespace x86Tester::Utils

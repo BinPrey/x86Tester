@@ -123,6 +123,7 @@ namespace x86Tester::Cpuid
             info.sm3 = (r[0] & (1u << 1)) != 0;
             info.sm4 = (r[0] & (1u << 2)) != 0;
             info.avxifma = (r[0] & (1u << 23)) != 0;
+            info.raoint = (r[0] & (1u << 3)) != 0;
             info.avxvnniint8 = (r[3] & (1u << 4)) != 0;
             info.avxneconvert = (r[3] & (1u << 5)) != 0;
             info.avxvnniint16 = (r[3] & (1u << 10)) != 0;

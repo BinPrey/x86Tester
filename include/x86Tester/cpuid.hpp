@@ -52,6 +52,7 @@ namespace x86Tester::Cpuid
         bool avxneconvert : 1;
         bool avxvnniint8 : 1;
         bool avxvnniint16 : 1;
+        bool raoint : 1;
         bool cet : 1;
         bool pku : 1;
         bool keylocker : 1;

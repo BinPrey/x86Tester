@@ -428,7 +428,7 @@ namespace x86Tester::tests
         ZydisDisassembledInstruction dis{};
         ASSERT_TRUE(ZYAN_SUCCESS(ZydisDisassembleIntel(mode, 0, instrBytes.data(), instrBytes.size(), &dis)));
 
-        const auto reads = Generator::getReadRegisters(dis);
+        const auto reads = Generator::getReadRegisters(dis.info, dis.operands);
 
         ASSERT_NE(std::ranges::find(reads, ZYDIS_REGISTER_YMM15), reads.end())
             << "the aliased source must fold into the wider ymm15";
@@ -444,7 +444,7 @@ namespace x86Tester::tests
         ZydisDisassembledInstruction dis{};
         ASSERT_TRUE(ZYAN_SUCCESS(ZydisDisassembleIntel(mode, 0, instrBytes.data(), instrBytes.size(), &dis)));
 
-        const auto reads = Generator::getReadRegisters(dis);
+        const auto reads = Generator::getReadRegisters(dis.info, dis.operands);
         ASSERT_FALSE(reads.empty());
         for (const auto reg : reads)
             ASSERT_EQ(ZydisRegisterGetClass(reg), ZYDIS_REGCLASS_XMM)

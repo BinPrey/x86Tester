@@ -13,6 +13,7 @@ namespace x86Tester::Execution
     struct Context;
 
     inline constexpr std::uint64_t kMemoryWindowAddress = 0x4000000ull + 128 + 1024;
+    inline constexpr std::uint64_t kCodeAddress = 0x4000000ull + 1;
 
     enum class ExecutionStatus
     {
@@ -21,6 +22,7 @@ namespace x86Tester::Execution
         ExceptionIntDivideError,
         ExceptionIntOverflow,
         IllegalInstruction,
+        ExceptionGeneralProtection,
     };
 
     Context* prepare(ZydisMachineMode mode, std::span<const std::uint8_t> code);
@@ -52,6 +54,8 @@ namespace x86Tester::Execution
     Context* acquireContext(ZydisMachineMode mode, std::span<const std::uint8_t> code);
 
     void releaseContext(Context* ctx, bool healthy);
+
+    void restoreFpControlDefaults(Context* ctx);
 
     ExecutionStatus getExecutionStatus(Context* ctx);
 
@@ -128,6 +132,11 @@ namespace x86Tester::Execution
         bool fillStackWindow()
         {
             return x86Tester::Execution::fillStackWindow(ctx);
+        }
+
+        void restoreFpControlDefaults()
+        {
+            x86Tester::Execution::restoreFpControlDefaults(ctx);
         }
 
         bool writeMemory(std::uint64_t address, std::span<const std::uint8_t> data)

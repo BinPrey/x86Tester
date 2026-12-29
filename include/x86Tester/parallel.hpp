@@ -111,8 +111,7 @@ namespace x86Tester
             }
             else
             {
-                // Keep 1 core available for the system and other tasks.
-                hw = std::max(1u, hw - 1);
+                hw = hw * 2;
             }
 
             return static_cast<std::size_t>(hw);
